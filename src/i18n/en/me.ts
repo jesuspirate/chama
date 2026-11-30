@@ -219,7 +219,7 @@ export const me: Record<string, string> = {
   "me.notifications": "Notifications",
   "me.notificationsHint": "Locked · claim ready · disputes · settled",
   "me.bgPushNativeSetup": "Install a UnifiedPush distributor to receive background alerts.",
-  "me.bgPushFcm": "Background alerts use Firebase Cloud Messaging.",
+  "me.bgPushMovedFromGoogle": "Chama no longer uses Google to deliver alerts. To get them while Chama is closed, install ntfy or another UnifiedPush app, then turn this on again.",
   "me.bgPushUnified": "Background alerts use your UnifiedPush distributor.",
   "me.bgPushForceStop": "Swiping Chama away is fine. Force stop switches alerts off until you open Chama again.",
   "me.bgPushNtfy": "For ntfy, turn on Instant delivery (always on in F-Droid) and turn off battery optimisation for ntfy.",

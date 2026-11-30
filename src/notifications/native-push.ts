@@ -7,7 +7,7 @@ export interface NativeAlertLogEntry {
   notificationsEnabled?: boolean; channelEnabled?: boolean;
   posts: { reason: string; verdict: string; notificationId: number | null; tag?: string; poster?: string }[];
 }
-export type NativePushStatus = { registerHttpStatus?: number; registeredTags?: string[]; lane: "fcm" | "unifiedpush" | "unavailable"; ready: boolean; registered: boolean; ntfy?: boolean; testReceived?: string; testHttpStatus?: number; testHttpNonce?: string; alertLog?: NativeAlertLogEntry[]; notificationsEnabled?: boolean; channelEnabled?: boolean };
+export type NativePushStatus = { registerHttpStatus?: number; registeredTags?: string[]; lane: "unifiedpush" | "unavailable"; movedFromGoogle?: boolean; ready: boolean; registered: boolean; ntfy?: boolean; testReceived?: string; testHttpStatus?: number; testHttpNonce?: string; alertLog?: NativeAlertLogEntry[]; notificationsEnabled?: boolean; channelEnabled?: boolean };
 interface NativePushPlugin {
   postChat(options: { note: string }): Promise<{ verdict: string }>;
   diagnostic(options: { diagnostic: string }): Promise<void>;

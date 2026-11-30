@@ -221,7 +221,7 @@ export const me: Record<string, string> = {
   "me.searchTradesNoMatch": "Aucun échange ne correspond à « {query} ».",
   "me.showMoreTrades": "Afficher {count} de plus",
   "me.bgPushNativeSetup": "Installez un distributeur UnifiedPush pour les alertes en arrière-plan.",
-  "me.bgPushFcm": "Les alertes utilisent Firebase Cloud Messaging.",
+  "me.bgPushMovedFromGoogle": "Chama n’utilise plus Google pour envoyer les alertes. Pour les recevoir quand Chama est fermé, installez ntfy ou une autre app UnifiedPush, puis réactivez cette option.",
   "me.bgPushUnified": "Les alertes utilisent votre distributeur UnifiedPush.",
   "me.bgPushForceStop": "Vous pouvez balayer Chama pour la fermer. Forcer l’arrêt désactive les alertes jusqu’à la prochaine ouverture de Chama.",
   "me.bgPushNtfy": "Pour ntfy, activez la livraison instantanée (toujours active avec F-Droid) et désactivez l’optimisation de la batterie pour ntfy.",

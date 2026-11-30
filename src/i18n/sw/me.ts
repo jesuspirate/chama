@@ -211,7 +211,7 @@ export const me: Record<string, string> = {
   "me.notifications": "Arifa",
   "me.notificationsHint": "Imefungwa · dai tayari · mizozo · imekamilika",
   "me.bgPushNativeSetup": "Sakinisha kisambazaji cha UnifiedPush kupokea arifa chinichini.",
-  "me.bgPushFcm": "Arifa hutumia Firebase Cloud Messaging.",
+  "me.bgPushMovedFromGoogle": "Chama haitumii tena Google kutuma arifa. Ili kuzipata Chama ikiwa imefungwa, sakinisha ntfy au programu nyingine ya UnifiedPush, kisha uwashe hii tena.",
   "me.bgPushUnified": "Arifa hutumia kisambazaji chako cha UnifiedPush.",
   "me.bgPushForceStop": "Unaweza kuondoa Chama kwenye programu za hivi karibuni. Kulazimisha kusimama huzima arifa hadi ufungue Chama tena.",
   "me.bgPushNtfy": "Kwa ntfy, washa uwasilishaji wa papo hapo (huwashwa daima kwenye F-Droid) na uzime uboreshaji wa betri kwa ntfy.",

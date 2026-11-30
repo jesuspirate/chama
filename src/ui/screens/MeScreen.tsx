@@ -2591,9 +2591,20 @@ function BackgroundPushRow() {
   const [testState, setTestState] = useState<"idle" | "waiting" | "received" | "failed">("idle");
   const { t } = useT();
   const [nativeStatus, setNativeStatus] = useState<NativePushStatus | null>(null);
+  const enablingRef = useRef(false);
   useEffect(() => {
     let active = true;
-    const refresh = () => { void nativePushStatus().then(status => { if (active) setNativeStatus(status); }); };
+    const refresh = () => { void nativePushStatus().then(status => {
+      if (!active) return;
+      setNativeStatus(status);
+      // Upgraded from a Firebase build: the phone already dropped the dead registration, so
+      // the switch reads off until alerts are turned on again through UnifiedPush. The phone
+      // clears movedFromGoogle only once a UnifiedPush endpoint registers; skip while enabling.
+      if (status?.movedFromGoogle && !enablingRef.current && backgroundPushEnabled()) {
+        setOn(false);
+        void disableBackgroundPush();
+      }
+    }); };
     refresh();
     const timer = setInterval(refresh, 2000);
     return () => { active = false; clearInterval(timer); };
@@ -2615,9 +2626,11 @@ function BackgroundPushRow() {
     }
     setBusy(true);
     setBlocked(false);
+    enablingRef.current = true;
     // enableBackgroundPush asks OS permission + subscribes; false = it couldn't
     // (denied, or the VPS/VAPID key isn't live yet). Reflect that honestly.
     void enableBackgroundPush().then(ok => {
+      enablingRef.current = false;
       setBusy(false);
       setOn(ok);
       setBlocked(!ok);
@@ -2625,11 +2638,11 @@ function BackgroundPushRow() {
   };
 
   const hint =
-    nativeStatus?.lane === "unavailable" ? t("me.bgPushNativeSetup")
+    nativeStatus?.movedFromGoogle && !on ? t("me.bgPushMovedFromGoogle")
+    : nativeStatus?.lane === "unavailable" ? t("me.bgPushNativeSetup")
     : needsInstall ? t("me.bgPushInstall")
     : !supported ? t(isNativeAppShell() ? "me.bgPushUnsupportedApp" : "me.bgPushUnsupported")
     : blocked ? t(nativeStatus || isNativeAppShell() ? "me.bgPushBlockedApp" : "me.bgPushBlocked")
-    : nativeStatus?.lane === "fcm" ? t("me.bgPushFcm")
     : nativeStatus?.lane === "unifiedpush" ? t("me.bgPushUnified")
     : t("me.bgPushHint");
 
