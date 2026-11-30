@@ -619,6 +619,10 @@ if [ "$APK_BYTES" -gt "$APK_LIMIT_BYTES" ]; then
   exit 1
 fi
 
+# Zapstore labels an APK "Google services" from its dex classes and manifest.
+# Chama ships none: refuse a build where a dependency brought them back.
+node "$ROOT_DIR/scripts/check-no-google-services.mjs" "$APK_PATH" || exit 1
+
 mkdir -p "$RELEASE_DIR"
 cp "$APK_PATH" "$RELEASE_APK"
 if command -v unzip >/dev/null 2>&1; then

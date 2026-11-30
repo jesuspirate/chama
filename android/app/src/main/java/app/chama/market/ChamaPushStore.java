@@ -96,7 +96,7 @@ final class ChamaPushStore {
         String old = prefs(c).getString("endpoint", "");
         String next = endpoint.toString();
         String tags = prefs(c).getString("tags", "[]");
-        prefs(c).edit().putString("endpoint", next).apply();
+        prefs(c).edit().putString("endpoint", next).remove("movedFromGoogle").apply();
         if (!old.isEmpty() && !old.equals(next)) send(c, "unregister", old, tags);
         send(c, "register", next, tags);
     }
@@ -129,10 +129,27 @@ final class ChamaPushStore {
         }
         String log = alertLog(c).toString();
         String lane = prefs(c).getString("lane", "");
-        prefs(c).edit().clear().putString("alertLog", log)
+        boolean moved = prefs(c).getBoolean("movedFromGoogle", false);
+        prefs(c).edit().clear().putString("alertLog", log).putBoolean("movedFromGoogle", moved)
             .putString("endpoint", endpoint).putString("lane", lane).apply();
         send(c, "unregister", endpoint, tags);
         NotificationManagerCompat.from(c).cancel(6501);
+    }
+
+    /**
+     * 6.4.34 and earlier registered Play-services phones through Firebase. This build has no
+     * Firebase receiver, so a stored FCM registration can never deliver again. Ask the alert
+     * server to forget that token (with every tag it holds), drop the dead endpoint and turn
+     * background alerts off so the user re-enables them through UnifiedPush. Idempotent.
+     */
+    static synchronized void retireFcm(Context c) {
+        SharedPreferences p = prefs(c);
+        if (!"fcm".equals(p.getString("lane", ""))) return;
+        boolean wasOn = enabled(c);
+        String endpoint = p.getString("endpoint", "");
+        if (!endpoint.isEmpty()) send(c, "unregister", endpoint, p.getString("tags", "[]"));
+        String log = alertLog(c).toString();
+        p.edit().clear().putString("alertLog", log).putBoolean("movedFromGoogle", wasOn || p.getBoolean("movedFromGoogle", false)).apply();
     }
 
     static void retry(Context c) {

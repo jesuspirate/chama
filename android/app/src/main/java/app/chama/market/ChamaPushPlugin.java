@@ -10,10 +10,6 @@ import com.getcapacitor.PermissionState;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
-import com.google.android.gms.common.GoogleApiAvailabilityLight;
-import com.google.android.gms.common.ConnectionResult;
-import com.google.firebase.FirebaseApp;
-import com.google.firebase.messaging.FirebaseMessaging;
 import org.unifiedpush.android.connector.UnifiedPush;
 import org.json.JSONObject;
 import static org.unifiedpush.android.connector.ConstantsKt.INSTANCE_DEFAULT;
@@ -22,15 +18,15 @@ import static org.unifiedpush.android.connector.ConstantsKt.INSTANCE_DEFAULT;
     @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS })
 })
 public class ChamaPushPlugin extends Plugin {
+    // UnifiedPush is the only closed-app transport: the APK carries no Google code.
     private String lane() {
-        if (GoogleApiAvailabilityLight.getInstance().isGooglePlayServicesAvailable(getContext()) == ConnectionResult.SUCCESS
-            && FirebaseApp.initializeApp(getContext()) != null) return "fcm";
         return UnifiedPush.getDistributors(getContext()).isEmpty() ? "unavailable" : "unifiedpush";
     }
 
     @PluginMethod public void status(PluginCall call) {
         JSObject result = new JSObject();
         result.put("lane", lane());
+        result.put("movedFromGoogle", ChamaPushStore.prefs(getContext()).getBoolean("movedFromGoogle", false));
         result.put("alertLog", ChamaPushStore.alertLog(getContext()));
         result.put("registerHttpStatus", ChamaPushStore.prefs(getContext()).getInt("registerHttpStatus", 0));
         try { result.put("registeredTags", new org.json.JSONArray(ChamaPushStore.prefs(getContext()).getString("registeredTags", "[]"))); }
@@ -50,7 +46,10 @@ public class ChamaPushPlugin extends Plugin {
     }
 
     private String pendingTrade;
-    @Override public void load() { readTradeIntent(getActivity().getIntent()); }
+    @Override public void load() {
+        ChamaPushStore.retireFcm(getContext());
+        readTradeIntent(getActivity().getIntent());
+    }
     @Override protected void handleOnNewIntent(android.content.Intent intent) { readTradeIntent(intent); }
     private void readTradeIntent(android.content.Intent intent) {
         if (intent == null || intent.getData() == null) return;
@@ -137,30 +136,19 @@ public class ChamaPushPlugin extends Plugin {
 
     private void subscribe(PluginCall call) {
         String transport = lane();
-        if (transport.equals("unavailable")) { call.reject("Install a UnifiedPush distributor or configure Firebase with Play services"); return; }
+        if (transport.equals("unavailable")) { call.reject("Install a UnifiedPush distributor"); return; }
         if (!transport.equals(ChamaPushStore.prefs(getContext()).getString("lane", ""))) {
             ChamaPushStore.prefs(getContext()).edit().remove("endpoint").apply();
         }
         ChamaPushStore.prefs(getContext()).edit().putBoolean("enabled", true).putString("lane", transport).apply();
         ChamaPushStore.retry(getContext());
-        if (transport.equals("fcm")) {
-            FirebaseMessaging.getInstance().setAutoInitEnabled(true);
-            FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
-                if (!task.isSuccessful()) { call.reject("FCM registration failed"); return; }
-                try {
-                    ChamaPushStore.endpoint(getContext(), new JSONObject().put("transport", "fcm").put("token", task.getResult()));
-                    call.resolve();
-                } catch (Exception e) { call.reject("FCM registration failed"); }
-            });
-        } else {
-            getActivity().runOnUiThread(() -> UnifiedPush.tryUseCurrentOrDefaultDistributor(getActivity(), success -> {
-                if (success) {
-                    UnifiedPush.register(getContext(), INSTANCE_DEFAULT, "Chama", call.getString("vapid"));
-                    call.resolve(); // Endpoint arrives asynchronously; status.ready acknowledges it.
-                } else call.reject("No UnifiedPush distributor selected");
-                return kotlin.Unit.INSTANCE;
-            }));
-        }
+        getActivity().runOnUiThread(() -> UnifiedPush.tryUseCurrentOrDefaultDistributor(getActivity(), success -> {
+            if (success) {
+                UnifiedPush.register(getContext(), INSTANCE_DEFAULT, "Chama", call.getString("vapid"));
+                call.resolve(); // Endpoint arrives asynchronously; status.ready acknowledges it.
+            } else call.reject("No UnifiedPush distributor selected");
+            return kotlin.Unit.INSTANCE;
+        }));
     }
 
     @PluginMethod public void register(PluginCall call) { updateTags(call, true); }

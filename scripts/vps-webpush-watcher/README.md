@@ -93,15 +93,17 @@ Tagged Web Push wakes remain compatible with PWA clients that ignore opaque hint
 
 - `transport: "unifiedpush"` with the connector’s HTTPS endpoint and Web Push
   keys. The watcher encrypts `{wake: 1, sentAt: <milliseconds>, tags: [<opaque tag>]}` with VAPID.
-- `transport: "fcm"` with an opaque device token. Set `FCM_SERVICE_ACCOUNT_FILE`
-  to a protected server-side JSON service-account file authorized to send for the
-  matching Firebase project. The watcher obtains short-lived OAuth credentials
-  and sends data-only messages, never Firebase display-notification payloads.
+- `transport: "fcm"` (legacy reader) with an opaque device token. Set
+  `FCM_SERVICE_ACCOUNT_FILE` to a protected server-side JSON service-account file
+  authorized to send for the matching Firebase project. The watcher obtains
+  short-lived OAuth credentials and sends data-only messages, never Firebase
+  display-notification payloads.
 
-Build the APK with the Firebase Android app’s public `google-services.json` for
-`app.chama.market` to enable FCM. Do not put service-account/private keys in the
-APK or this repository. Without Firebase configuration, UnifiedPush still works
-with an installed distributor. Both transports require the user to enable alerts.
+The APK no longer contains Firebase or any Google Play services code. Only
+6.4.34 and earlier register FCM tokens; newer builds unregister a stored FCM
+token on first launch and register again only through UnifiedPush. Keep the FCM
+sender until no supported client still registers FCM, then remove it. Alerts
+always require the user to enable them.
 
 `PUSH_ENDPOINT_HOSTS` is a comma-separated list of additional exact trusted HTTPS
 push hosts. Defaults allow `ntfy.sh`, `fcm.googleapis.com`,
