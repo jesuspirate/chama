@@ -9,6 +9,7 @@ import { putCachedEvents, clearEventCache } from './escrow-event-cache.js';
 import { canVote } from './state-machine.js';
 import { defaultDurableMoneyPublishStore, readDurableMoneyPublishes } from './durable-money-publish.js';
 import { setSimMode, eventIsSim } from '../sim/simMode.js';
+import { setLocalStorageUserScope } from '../storage/user-scope.js';
 
 // Only storage and the relay transport are replaced. Publishing, signature
 // verification, participant encryption, live delivery and cold replay are real.
@@ -19,6 +20,7 @@ Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   setItem: (key: string, value: string) => storage.set(key, value),
   removeItem: (key: string) => storage.delete(key),
 } });
+setLocalStorageUserScope('lock-publish-test');
 type Filter = { kinds?: number[]; authors?: string[]; '#d'?: string[] };
 class Relay {
   static all: Relay[] = [];
@@ -195,6 +197,7 @@ try {
     await run(mode, true);
   }
 } finally {
+  setLocalStorageUserScope(null);
   if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage);
   else Reflect.deleteProperty(globalThis, 'localStorage');
 }

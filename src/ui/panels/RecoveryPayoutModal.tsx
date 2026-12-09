@@ -35,6 +35,7 @@ import type {
 } from "../../payments/balance-recovery.js";
 import {
   getPayoutRecord,
+  recordPayoutIntent,
   recordPayoutSubmitted,
   markPayoutSettled,
   clearPayoutRecord,
@@ -144,6 +145,7 @@ export function RecoveryPayoutModal({
             onPhase: (phase) => setStage({ kind: "running", phase }),
             // R3-1 double-pay guard — shares the claim path's escrow-keyed journal.
             getPayoutRecord,
+            recordPayoutIntent,
             recordPayoutSubmitted,
             markPayoutSettled,
             clearPayoutRecord,

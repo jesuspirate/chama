@@ -20,6 +20,7 @@
 
 import { markSatsTracesDrained, recordSatsTrace } from "./sats-trace.js";
 import { MATERIAL_RECOVERY_MIN_SATS } from "./lightning-fees.js";
+import { LN_PAY_REFUNDED, LN_PAY_SUBMIT_FAILED } from "./ln-pay-codes.js";
 
 export type RecoveryPayoutPhase =
   | { kind: "paying-invoice" }
@@ -68,6 +69,7 @@ export interface RunRecoveryPayoutOpts {
   // All optional + only active when traceContext.escrowId is set, so existing
   // callers/tests run unchanged. See payments/payout-journal.ts.
   getPayoutRecord?: (escrowId: string) => { status: "intent" | "submitted" | "settled"; operationId?: string } | null;
+  recordPayoutIntent?: (input: { escrowId: string; amountMsats?: number }) => void;
   recordPayoutSubmitted?: (input: { escrowId: string; operationId?: string; amountMsats?: number }) => void;
   markPayoutSettled?: (escrowId: string, operationId?: string) => void;
   clearPayoutRecord?: (escrowId: string) => void;
@@ -202,6 +204,19 @@ export async function runRecoveryPayout(
     }
   }
 
+  if (guardKey && opts.recordPayoutIntent) {
+    try {
+      opts.recordPayoutIntent({ escrowId: guardKey, amountMsats: opts.traceContext?.amountMsats });
+    } catch (e) {
+      const error = errorMessage(
+        e,
+        "Can't recover safely right now — the anti-double-pay guard couldn't be saved. No payment was sent; try again.",
+      );
+      emit({ kind: "payout-failed", error });
+      return { kind: "payout-failed", error };
+    }
+  }
+
   emit({ kind: "paying-invoice" });
   try {
     const res = await opts.payInvoice(opts.bolt11);
@@ -235,9 +250,21 @@ export async function runRecoveryPayout(
       emit({ kind: "payout-confirming", error: RECOVERY_CONFIRMING_COPY });
       return { kind: "payout-confirming", error: RECOVERY_CONFIRMING_COPY };
     }
-    // Definite failure (confirmed refund, submit-failed, other) — re-paying is
-    // correct; drop any record so a retry isn't wrongly blocked.
-    if (guardKey) opts.clearPayoutRecord?.(guardKey);
+    // Only a CODED definite failure clears the guard: a confirmed refund or a
+    // submit the gateway rejected before any payment existed. Uncoded throws
+    // (e.g. proxy 502/504 or broken transport) say nothing about whether the
+    // bridge already committed the payment, so keep the guard intact.
+    if (guardKey && (code === LN_PAY_REFUNDED || code === LN_PAY_SUBMIT_FAILED)) {
+      opts.clearPayoutRecord?.(guardKey);
+    } else if (guardKey) {
+      try {
+        opts.recordPayoutSubmitted?.({ escrowId: guardKey, operationId: opId, amountMsats: opts.traceContext?.amountMsats });
+      } catch (persistErr) {
+        console.error("[chama] recovery: recordPayoutSubmitted persist failed on uncoded pay error:", persistErr);
+      }
+      emit({ kind: "payout-confirming", error: RECOVERY_CONFIRMING_COPY });
+      return { kind: "payout-confirming", error: RECOVERY_CONFIRMING_COPY };
+    }
     const error = errorMessage(e, "Lightning payment failed");
     emit({ kind: "payout-failed", error });
     return { kind: "payout-failed", error };

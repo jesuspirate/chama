@@ -66,6 +66,12 @@ export interface RunFediFundAndLockDeps {
     notes: string,
     opts: { savedHandleId?: string; paymentDetailsInChat?: boolean; selectedItems?: SelectedMenuItem[] },
   ) => Promise<{ lockedNotesHash: string | null }>;
+  /** Mark the stashed funding as having entered LOCK publishing so boot drain
+   *  never re-absorbs without checking relay state. */
+  markPublishAttempted?: (escrowId: string, notesHash: string) => void;
+  /** Fresh relay load + replay used to rule out a committed LOCK before
+   *  re-absorbing after an ambiguous lockAndPublish error. */
+  loadEscrowState?: (escrowId: string) => Promise<import("../escrow-engine/types.js").EscrowState | null>;
 }
 
 export interface RunFediFundAndLockOpts extends RunFediFundAndLockDeps {
@@ -91,6 +97,13 @@ export interface RunFediFundAndLockOpts extends RunFediFundAndLockDeps {
 function errMessage(e: unknown, fallback: string): string {
   const msg = (e instanceof Error ? e.message : String(e ?? "")).trim();
   return msg || fallback;
+}
+
+function isProvenPrePublishRefusal(e: unknown): boolean {
+  const code = typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
+  if (code === "FED_MISMATCH_NOTES" || code === "FED_UNVERIFIED_NOTES") return true;
+  const msg = errMessage(e, "");
+  return msg.includes("No LOCK was published") || msg.includes("No sats moved");
 }
 
 /** Item 1 (realized as copy, not a gate — there is no Fedi host-wallet balance
@@ -232,8 +245,15 @@ export async function runFediFundAndLock(
   emit({ kind: "fedi-ecash-created" });
   emit({ kind: "locking" });
 
-  // Lock the notes + publish LOCK. A throw (amount mismatch — "No LOCK was
-  // published" — or publish failure) means no LOCK exists → refund (EXIT B).
+  // Mark publish-attempted BEFORE calling lockAndPublish so a crash or
+  // ambiguous network error never blindly re-absorbs notes that landed on relays.
+  try {
+    opts.markPublishAttempted?.(escrowId, expectedNotesHash);
+  } catch (e) {
+    console.warn("[chama] fedi-fund: markPublishAttempted failed:", e);
+  }
+
+  // Lock the notes + publish LOCK.
   let lockedNotesHash: string | null;
   try {
     ({ lockedNotesHash } = await opts.lockAndPublish(escrowId, notes, {
@@ -241,7 +261,28 @@ export async function runFediFundAndLock(
       selectedItems: opts.selectedItems,
     }));
   } catch (e) {
-    return await recoverFailedLock(reabsorb, errMessage(e, "LOCK failed."), emit, stashed);
+    const msg = errMessage(e, "LOCK failed.");
+    if (opts.loadEscrowState && !isProvenPrePublishRefusal(e)) {
+      const replayed = await opts.loadEscrowState(escrowId).catch(() => null);
+      if (replayed?.lock?.notesHash === expectedNotesHash) {
+        opts.clearFunding(escrowId);
+        emit({ kind: "locked" });
+        return { kind: "locked" };
+      }
+      const uncommitted = replayed != null && (
+        (!!replayed.lock?.notesHash && replayed.lock.notesHash !== expectedNotesHash)
+        || !!replayed.rejectedLocks?.some((row) => row.event.payload.notesHash === expectedNotesHash)
+        || (replayed.status === "CANCELLED" && !replayed.lock?.notesHash)
+      );
+      if (!uncommitted) {
+        const err = stashed
+          ? `${msg} Your sats are saved while Chama confirms whether the lock reached relays.`
+          : `${msg} ${UNSAVED_NOTES_COPY}`;
+        emit({ kind: "lock-failed", error: err });
+        return { kind: "lock-failed", error: err };
+      }
+    }
+    return await recoverFailedLock(reabsorb, msg, emit, stashed);
   }
 
   // Positive confirmation: commit ONLY on a genuine LOCKED-with-our-notesHash.

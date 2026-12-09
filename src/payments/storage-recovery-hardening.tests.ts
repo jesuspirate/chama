@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { EscrowStatus, type EscrowState } from "../escrow-engine/types.js";
+import {
+  getStrictScopedStorageItem,
+  removeStrictScopedStorageItem,
+  scopedStorageKey,
+  setLocalStorageUserScope,
+  setStrictScopedStorageItem,
+} from "../storage/user-scope.js";
+import {
+  ECASH_EXPORT_KEY,
+  assertEcashExportWritable,
+  getEcashExport,
+  stashEcashExport,
+} from "./ecash-exports.js";
+import {
+  PAYOUT_JOURNAL_KEY,
+  assertPayoutJournalReadable,
+  assertPayoutJournalWritable,
+  getPayoutRecord,
+} from "./payout-journal.js";
+import {
+  PENDING_NATIVE_LOCKS_KEY,
+  assertNativeLockStashWritable,
+  drainPendingNativeLocks,
+  getPendingNativeLock,
+  stashNativeLockIntent,
+  upgradeNativeLockToSpent,
+} from "../fedimint/pending-native-locks.js";
+import {
+  PENDING_REDEMPTIONS_KEY,
+  stashPendingRedemption,
+} from "../fedimint/pending-redemptions.js";
+import {
+  PENDING_FUNDINGS_KEY,
+  clearAllPendingFundings,
+  drainPendingFundings,
+  listPendingFundings,
+  markPendingFundingPublishAttempted,
+  stashPendingFunding,
+} from "../fedimint/pending-fundings.js";
+import { runFediFundAndLock } from "./fedi-fund-and-lock.js";
+import { runRecoveryPayout } from "./balance-recovery.js";
+import { LN_PAY_REFUNDED, LN_PAY_SUBMIT_FAILED } from "./ln-pay-codes.js";
+
+const store = new Map<string, string>();
+let throwOnGet: ((key: string) => boolean) | null = null;
+
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    getItem(key: string) {
+      if (throwOnGet?.(key)) throw new Error("SecurityError: storage read blocked");
+      return store.has(key) ? store.get(key)! : null;
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    clear() {
+      store.clear();
+    },
+  },
+});
+
+const sha = (s: string) => bytesToHex(sha256(new TextEncoder().encode(s)));
+
+// 1. Strict scoped storage never touches quarantined unscoped legacy keys when scope is null.
+{
+  store.clear();
+  store.set("chama_legacy_money", "legacy_bearer_secret");
+  setLocalStorageUserScope(null);
+  assert.equal(getStrictScopedStorageItem("chama_legacy_money"), null);
+  assert.throws(() => setStrictScopedStorageItem("chama_legacy_money", "overwrite"), /Sign in/);
+  removeStrictScopedStorageItem("chama_legacy_money");
+  assert.equal(store.get("chama_legacy_money"), "legacy_bearer_secret", "quarantined legacy key stays intact");
+}
+
+// 2. ecash-exports uses strict scoped storage, refuses corrupt bearer copies, and probes _probe.
+{
+  store.clear();
+  store.set(ECASH_EXPORT_KEY, JSON.stringify({ notes: "legacy_oob", amountMsats: 50_000, createdAt: 1 }));
+  setLocalStorageUserScope("alice");
+  assert.equal(getEcashExport(), null, "new identity must not claim unscoped legacy ecash export");
+  assert.equal(assertEcashExportWritable(), null);
+  assert.ok(store.has(ECASH_EXPORT_KEY), "writability probe must not delete quarantined legacy export");
+  assert.equal(store.has(scopedStorageKey(`${ECASH_EXPORT_KEY}_probe`)), false, "probe key cleaned up");
+
+  // Corrupt existing value must throw fail-closed and remain untouched on disk.
+  const corrupt = "{corrupt-bearer-json";
+  store.set(scopedStorageKey(ECASH_EXPORT_KEY), corrupt);
+  assert.throws(() => assertEcashExportWritable(), /can't be read/);
+  assert.equal(store.get(scopedStorageKey(ECASH_EXPORT_KEY)), corrupt, "corrupt bearer copy must not be overwritten");
+
+  // Clean write & read works under active scope.
+  store.delete(scopedStorageKey(ECASH_EXPORT_KEY));
+  stashEcashExport({ notes: "alice_oob", amountMsats: 25_000 });
+  assert.equal(getEcashExport()?.notes, "alice_oob");
+}
+
+// 3. payout-journal fails closed on storage read errors and preserves quarantined legacy records.
+{
+  store.clear();
+  store.set(PAYOUT_JOURNAL_KEY, JSON.stringify({ legacy: { escrowId: "legacy", status: "settled", createdAt: 1 } }));
+  setLocalStorageUserScope("alice");
+  assert.equal(getPayoutRecord("legacy"), null, "payout journal must not inherit unscoped legacy records");
+  assertPayoutJournalReadable();
+  assertPayoutJournalWritable();
+  assert.ok(store.has(PAYOUT_JOURNAL_KEY), "legacy payout journal remains quarantined");
+
+  throwOnGet = (k) => k === scopedStorageKey(PAYOUT_JOURNAL_KEY);
+  try {
+    assert.throws(() => assertPayoutJournalReadable(), /SecurityError/);
+    assert.throws(() => assertPayoutJournalWritable(), /SecurityError/);
+  } finally {
+    throwOnGet = null;
+  }
+}
+
+// 4. pending-native-locks & pending-redemptions refuse to overwrite corrupt stashes,
+//    and drainPendingNativeLocks invokes onSettled to retire durable money-publish entries.
+{
+  store.clear();
+  setLocalStorageUserScope("alice");
+  const corruptLock = "{corrupt-native-locks";
+  store.set(scopedStorageKey(PENDING_NATIVE_LOCKS_KEY), corruptLock);
+  assert.throws(() => assertNativeLockStashWritable());
+  assert.throws(() => stashNativeLockIntent({ escrowId: "e1", amountMsats: 10_000, federationId: "fed1" }));
+  assert.equal(store.get(scopedStorageKey(PENDING_NATIVE_LOCKS_KEY)), corruptLock);
+
+  const corruptRedeem = "[not-a-map]";
+  store.set(scopedStorageKey(PENDING_REDEMPTIONS_KEY), corruptRedeem);
+  assert.throws(() => stashPendingRedemption({
+    escrowId: "r1", oobNotes: "oob", notesHash: "h", amountMsats: 10_000,
+  }));
+  assert.equal(store.get(scopedStorageKey(PENDING_REDEMPTIONS_KEY)), corruptRedeem);
+
+  // Boot drain notifies onSettled when an entry commits or re-absorbs.
+  store.delete(scopedStorageKey(PENDING_NATIVE_LOCKS_KEY));
+  upgradeNativeLockToSpent({
+    escrowId: "drain_committed",
+    oobNotes: "oob_committed",
+    amountMsats: 10_000,
+    federationId: "fed1",
+  });
+  const settledCalls: Array<{ id: string; outcome: string }> = [];
+  const summary = await drainPendingNativeLocks({
+    loadEscrow: async () => ({ status: EscrowStatus.LOCKED, lock: { notesHash: "hash(oob_committed)" } } as unknown as EscrowState),
+    getConnectedRelayCount: () => 2,
+    redeemNotes: async () => { throw new Error("must not redeem committed lock"); },
+    currentFederationId: () => "fed1",
+    hashNotes: async (n) => `hash(${n})`,
+    onSettled: (id, outcome) => settledCalls.push({ id, outcome }),
+  });
+  assert.equal(summary.clearedCommitted, 1);
+  assert.deepEqual(settledCalls, [{ id: "drain_committed", outcome: "cleared-committed" }]);
+  assert.equal(getPendingNativeLock("drain_committed"), null);
+}
+
+// 5. Fedi pending-fundings & runFediFundAndLock never hollow out a live committed LOCK.
+{
+  store.clear();
+  setLocalStorageUserScope("alice");
+  const originalWindow = (globalThis as any).window;
+  const received: string[] = [];
+  (globalThis as any).window = {
+    fediInternal: {
+      async generateEcash() { return { notes: "x" }; },
+      async receiveEcash(ecash: string) { received.push(ecash); return { msats: 50_000 }; },
+    },
+  };
+  try {
+    // 5a. publish-attempted + committed LOCK on relay -> cleared WITHOUT calling receiveFediEcash.
+    const liveNotes = "fedi-live-escrow-notes";
+    stashPendingFunding({ escrowId: "fedi_live", oobNotes: liveNotes, amountMsats: 50_000 });
+    markPendingFundingPublishAttempted("fedi_live", sha(liveNotes));
+    const s1 = await drainPendingFundings({
+      loadEscrow: async () => ({ status: EscrowStatus.LOCKED, lock: { notesHash: sha(liveNotes) } } as unknown as EscrowState),
+    });
+    assert.equal(s1.clearedCommitted, 1);
+    assert.equal(s1.reabsorbed, 0);
+    assert.equal(received.length, 0, "committed Fedi LOCK must NEVER be re-absorbed");
+    assert.equal(listPendingFundings().length, 0);
+
+    // 5b. publish-attempted + relay absent/unconfirmed -> kept, NEVER re-absorbed.
+    const ambigNotes = "fedi-ambig-notes";
+    stashPendingFunding({ escrowId: "fedi_ambig", oobNotes: ambigNotes, amountMsats: 50_000 });
+    markPendingFundingPublishAttempted("fedi_ambig", sha(ambigNotes));
+    const s2 = await drainPendingFundings({
+      loadEscrow: async () => ({ status: EscrowStatus.CREATED, lock: { notesHash: null } } as unknown as EscrowState),
+    });
+    assert.equal(s2.reabsorbed, 0);
+    assert.equal(s2.stillPending, 1);
+    assert.equal(received.length, 0, "unconfirmed publish-attempted Fedi LOCK must stay kept");
+    assert.equal(listPendingFundings().length, 1);
+
+    // 5c. publish-attempted + competing LOCK won -> positively uncommitted -> re-absorb & clear.
+    const s3 = await drainPendingFundings({
+      loadEscrow: async () => ({ status: EscrowStatus.LOCKED, lock: { notesHash: sha("other-notes") } } as unknown as EscrowState),
+    });
+    assert.equal(s3.reabsorbed, 1);
+    assert.deepEqual(received, [ambigNotes]);
+    assert.equal(listPendingFundings().length, 0);
+
+    // 5d. runFediFundAndLock: ambiguous lockAndPublish error when LOCK actually landed -> locked, no re-absorb!
+    received.length = 0;
+    let cleared = 0;
+    let markedPublish = 0;
+    const notes = "fedi-timeout-landed";
+    const terminal = await runFediFundAndLock({
+      escrowId: "fedi_timeout",
+      amountMsats: 50_000,
+      description: "test",
+      onPhase: () => {},
+      preflight: async () => {},
+      generateEcash: async () => ({ notes }),
+      receiveEcash: async (n) => { received.push(n); },
+      stashFunding: stashPendingFunding,
+      markPublishAttempted: (id, h) => { markedPublish++; markPendingFundingPublishAttempted(id, h); },
+      clearFunding: (id) => { cleared++; clearAllPendingFundings(); void id; },
+      hashNotes: async (n) => sha(n),
+      lockAndPublish: async () => { throw new Error("relay ACK timeout"); },
+      loadEscrowState: async () => ({ status: EscrowStatus.LOCKED, lock: { notesHash: sha(notes) } } as unknown as EscrowState),
+    });
+    assert.equal(markedPublish, 1);
+    assert.equal(terminal.kind, "locked", "committed LOCK recovered from relay timeout resolves locked");
+    assert.equal(received.length, 0, "must not re-absorb notes of a committed LOCK after relay timeout");
+    assert.equal(cleared, 1);
+
+    // 5e. runFediFundAndLock: ambiguous error + relay unreadable -> keeps stash, does NOT re-absorb inline.
+    const notes2 = "fedi-timeout-unknown";
+    const t2 = await runFediFundAndLock({
+      escrowId: "fedi_timeout_unknown",
+      amountMsats: 50_000,
+      description: "test",
+      onPhase: () => {},
+      preflight: async () => {},
+      generateEcash: async () => ({ notes: notes2 }),
+      receiveEcash: async (n) => { received.push(n); },
+      stashFunding: stashPendingFunding,
+      markPublishAttempted: markPendingFundingPublishAttempted,
+      clearFunding: () => { throw new Error("must not clear unconfirmed stash"); },
+      hashNotes: async (n) => sha(n),
+      lockAndPublish: async () => { throw new Error("relay ACK timeout"); },
+      loadEscrowState: async () => null,
+    });
+    assert.equal(t2.kind, "lock-failed");
+    assert.equal(received.length, 0, "must not re-absorb inline when relay state is unknown");
+    assert.equal(listPendingFundings().length, 1);
+    assert.equal(listPendingFundings()[0].stage, "publish-attempted");
+  } finally {
+    if (originalWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = originalWindow;
+    clearAllPendingFundings();
+  }
+}
+
+// 6. balance-recovery keeps guard on uncoded transport throws and only clears on coded definite failures.
+{
+  let status: "intent" | "submitted" | "settled" | null = null;
+  let cleared = 0;
+  let intents = 0;
+  let submitted = 0;
+  const terminal = await runRecoveryPayout({
+    bolt11: "lnbc100n1p504",
+    saveAfter: false,
+    payInvoice: async () => { throw new Error("504 Gateway Time-out"); },
+    traceContext: { escrowId: "rec_504", amountMsats: 50_000 },
+    addOrTouchLightningHandle: () => {},
+    onPhase: () => {},
+    getPayoutRecord: () => (status ? { status } : null),
+    recordPayoutIntent: () => { intents++; status = "intent"; },
+    recordPayoutSubmitted: () => { submitted++; status = "submitted"; },
+    markPayoutSettled: () => { status = "settled"; },
+    clearPayoutRecord: () => { cleared++; status = null; },
+  });
+  assert.equal(intents, 1);
+  assert.equal(submitted, 1);
+  assert.equal(cleared, 0, "uncoded transport throw must NOT clear payout guard");
+  assert.equal(terminal.kind, "payout-confirming", "uncoded transport throw must surface payout-confirming");
+
+  // Explicit coded failures (LN_PAY_REFUNDED / LN_PAY_SUBMIT_FAILED) DO clear and allow retry.
+  for (const code of [LN_PAY_REFUNDED, LN_PAY_SUBMIT_FAILED]) {
+    status = null;
+    cleared = 0;
+    const retryable = await runRecoveryPayout({
+      bolt11: "lnbc100n1prefunded",
+      saveAfter: false,
+      payInvoice: async () => { throw Object.assign(new Error("no route"), { code }); },
+      traceContext: { escrowId: `rec_${code}`, amountMsats: 50_000 },
+      addOrTouchLightningHandle: () => {},
+      onPhase: () => {},
+      getPayoutRecord: () => (status ? { status } : null),
+      recordPayoutIntent: () => { status = "intent"; },
+      recordPayoutSubmitted: () => { status = "submitted"; },
+      markPayoutSettled: () => { status = "settled"; },
+      clearPayoutRecord: () => { cleared++; status = null; },
+    });
+    assert.equal(cleared, 1, `${code} clears payout guard`);
+    assert.equal(retryable.kind, "payout-failed");
+  }
+}
+
+setLocalStorageUserScope(null);
+console.log("PASS storage, payout-journal, Fedi recovery, and balance-recovery hardening checks");

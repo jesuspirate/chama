@@ -18,9 +18,10 @@
 // browser.
 
 import {
-  getScopedStorageItem,
-  removeScopedStorageItem,
-  setScopedStorageItem,
+  getStrictScopedStorageItem,
+  readStrictScopedStorageItem,
+  removeStrictScopedStorageItem,
+  setStrictScopedStorageItem,
 } from "../storage/user-scope.js";
 
 /** localStorage key (versioned for future payload migrations). */
@@ -46,6 +47,34 @@ export interface EcashExport {
   claimPublished?: boolean;
 }
 
+/** Strict reader: throws when storage is unreadable or holds a corrupt value
+ *  so a pre-spend probe never overwrites a surviving bearer note. */
+function loadEcashExportStrict(): EcashExport | null {
+  const raw = readStrictScopedStorageItem(ECASH_EXPORT_KEY);
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    throw new Error(
+      "This device's pending ecash recovery copy can't be read. Refusing to overwrite it — no sats moved.",
+      { cause: e },
+    );
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof (parsed as { notes?: unknown }).notes !== "string" ||
+    typeof (parsed as { amountMsats?: unknown }).amountMsats !== "number"
+  ) {
+    throw new Error(
+      "This device's pending ecash recovery copy can't be read. Refusing to overwrite it — no sats moved.",
+    );
+  }
+  return parsed as EcashExport;
+}
+
 /** Persist a freshly-generated export. Called immediately after spendNotes,
  *  BEFORE the string is shown, so a close/crash can never lose it. */
 export function stashEcashExport(input: {
@@ -66,7 +95,7 @@ export function stashEcashExport(input: {
       escrowId: input.escrowId,
       claimPublished: input.claimPublished,
     };
-    setScopedStorageItem(ECASH_EXPORT_KEY, JSON.stringify(entry));
+    setStrictScopedStorageItem(ECASH_EXPORT_KEY, JSON.stringify(entry));
     console.info(
       `[chama] ecash-export stashed amountMsats=${input.amountMsats} ` +
       `notesLen=${input.notes.length}`,
@@ -80,7 +109,7 @@ export function stashEcashExport(input: {
 
 /** Mark the stash/display boundary only after CLAIM reached a relay. */
 export function markClaimEcashExportPublished(escrowId: string): void {
-  const entry = getEcashExport();
+  const entry = loadEcashExportStrict();
   if (!entry || entry.source !== "claim" || entry.escrowId !== escrowId) {
     throw new Error("This claim's ecash recovery copy was not found.");
   }
@@ -97,7 +126,7 @@ export function markClaimEcashExportPublished(escrowId: string): void {
 /** Fail closed before any spend. Also prevents one pending bearer note from
  *  being overwritten by another. A same-claim record is a resumable success. */
 export function assertEcashExportWritable(escrowId?: string): EcashExport | null {
-  const existing = getEcashExport();
+  const existing = loadEcashExportStrict();
   if (existing) {
     if (escrowId && existing.source === "claim" && existing.escrowId === escrowId) {
       return existing;
@@ -106,13 +135,14 @@ export function assertEcashExportWritable(escrowId?: string): EcashExport | null
       "Finish the pending ecash export in Me before creating another one. No sats moved.",
     );
   }
+  const probeKey = `${ECASH_EXPORT_KEY}_probe`;
   const probe = `chama-ecash-export-probe-${Date.now()}`;
   try {
-    setScopedStorageItem(ECASH_EXPORT_KEY, probe);
-    if (getScopedStorageItem(ECASH_EXPORT_KEY) !== probe) throw new Error("storage verification failed");
-    removeScopedStorageItem(ECASH_EXPORT_KEY);
+    setStrictScopedStorageItem(probeKey, probe);
+    if (getStrictScopedStorageItem(probeKey) !== probe) throw new Error("storage verification failed");
+    removeStrictScopedStorageItem(probeKey);
   } catch (e) {
-    try { if (getScopedStorageItem(ECASH_EXPORT_KEY) === probe) removeScopedStorageItem(ECASH_EXPORT_KEY); } catch {}
+    try { if (getStrictScopedStorageItem(probeKey) === probe) removeStrictScopedStorageItem(probeKey); } catch {}
     throw new Error(
       "Can't export ecash safely right now because this device can't persist the recovery copy. No sats moved.",
       { cause: e },
@@ -125,7 +155,7 @@ export function assertEcashExportWritable(escrowId?: string): EcashExport | null
  *  surface in Me and the modal's resume-from-stash branch. */
 export function getEcashExport(): EcashExport | null {
   try {
-    const raw = getScopedStorageItem(ECASH_EXPORT_KEY);
+    const raw = getStrictScopedStorageItem(ECASH_EXPORT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (
@@ -145,7 +175,7 @@ export function getEcashExport(): EcashExport | null {
  *  the note elsewhere. The funds now live in the destination wallet. */
 export function clearEcashExport(): void {
   try {
-    removeScopedStorageItem(ECASH_EXPORT_KEY);
+    removeStrictScopedStorageItem(ECASH_EXPORT_KEY);
     console.info("[chama] ecash-export cleared (user confirmed import)");
   } catch (e) {
     console.warn("[chama] ecash-export: clear failed:", e);

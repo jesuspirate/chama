@@ -39,9 +39,9 @@
 // localStorage, versioned key, durable across crashes / refreshes.
 
 import {
-  getScopedStorageItem,
-  removeScopedStorageItem,
-  setScopedStorageItem,
+  readStrictScopedStorageItem,
+  removeStrictScopedStorageItem,
+  setStrictScopedStorageItem,
 } from "../storage/user-scope.js";
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -100,7 +100,7 @@ type Journal = Record<string, PayoutRecord>;
  *  it as empty would re-open the double-pay window, and writing over it would
  *  destroy the evidence. Writers and the pre-send probe use this. */
 function loadJournalStrict(): Journal {
-  const raw = getScopedStorageItem(PAYOUT_JOURNAL_KEY);
+  const raw = readStrictScopedStorageItem(PAYOUT_JOURNAL_KEY);
   if (!raw) return {};
   const parsed: unknown = JSON.parse(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -130,7 +130,7 @@ function saveJournal(journal: Journal): void {
   // refuses to end in a re-payable state when the guard can't be saved, so a
   // payout is never dispatched (or left retry-able) without a working guard.
   // Swallowing here silently re-opened the double-pay window.
-  setScopedStorageItem(PAYOUT_JOURNAL_KEY, JSON.stringify(journal));
+  setStrictScopedStorageItem(PAYOUT_JOURNAL_KEY, JSON.stringify(journal));
 }
 
 /**
@@ -146,9 +146,9 @@ export function assertPayoutJournalWritable(): void {
   // yet" and then overwritten by the intent write. Refuse instead.
   loadJournalStrict();
   const probeKey = `${PAYOUT_JOURNAL_KEY}_probe`;
-  setScopedStorageItem(probeKey, "1");
+  setStrictScopedStorageItem(probeKey, "1");
   try {
-    removeScopedStorageItem(probeKey);
+    removeStrictScopedStorageItem(probeKey);
   } catch {
     // Cleanup is best-effort; the write above is the load-bearing probe.
   }
@@ -284,7 +284,7 @@ export function listPayoutRecords(): PayoutRecord[] {
 /** Wipe the whole journal. Tests + a future advanced-settings action only. */
 export function clearAllPayoutRecords(): void {
   try {
-    removeScopedStorageItem(PAYOUT_JOURNAL_KEY);
+    removeStrictScopedStorageItem(PAYOUT_JOURNAL_KEY);
   } catch (e) {
     console.warn("[chama] payout-journal: clearAll failed:", e);
   }

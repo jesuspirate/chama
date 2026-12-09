@@ -4,11 +4,13 @@ import { EscrowStatus, Outcome, type EscrowState } from '../escrow-engine/types.
 import { publishDeliveredClaim } from './delivered-claim.js';
 import { runClaimAndPayout } from './claim-and-payout.js';
 import { selectPayoutReattachTargets } from '../ui/decisions.js';
+import { setLocalStorageUserScope } from '../storage/user-scope.js';
 const storage = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   getItem: (k: string) => storage.get(k) ?? null,
   setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k),
 } });
+setLocalStorageUserScope('me');
 let state = { id: 'claim-preview', status: EscrowStatus.APPROVED, resolvedOutcome: Outcome.RELEASE,
   category: 'p2p-trade', amountMsats: 100_000, participants: { buyer: 'me', seller: 'peer', arbiter: 'arb' },
   eventChain: [], lock: { notesHash: 'verified', shares: new Map([1, 2].map(index => [String(index), { encryptedFor: { me: JSON.stringify({index, data: 'share'}) } }])) },
