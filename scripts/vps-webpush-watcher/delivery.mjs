@@ -1,10 +1,14 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 
+const MAX_ENDPOINT_URL_LEN = 2048;
+
 /** Only operator-trusted HTTPS push hosts. Never let registration become an SSRF proxy. */
 export function validSubscription(s, extraHosts = []) {
-  if (s?.transport === "fcm") return typeof s.token === "string" && /^[A-Za-z0-9:_-]{80,4096}$/.test(s.token);
-  if (s?.transport && !["webpush", "unifiedpush"].includes(s.transport)) return false;
+  if (!s || typeof s !== "object" || Array.isArray(s)) return false;
+  if (s.transport === "fcm") return typeof s.token === "string" && /^[A-Za-z0-9:_-]{80,4096}$/.test(s.token);
+  if (s.transport && !["webpush", "unifiedpush"].includes(s.transport)) return false;
+  if (typeof s.endpoint !== "string" || s.endpoint.length === 0 || s.endpoint.length > MAX_ENDPOINT_URL_LEN) return false;
   try {
     const url = new URL(s.endpoint);
     const trusted = ["fcm.googleapis.com", "updates.push.services.mozilla.com", "web.push.apple.com", "ntfy.sh", ...extraHosts];
@@ -17,6 +21,37 @@ export function validSubscription(s, extraHosts = []) {
       && Buffer.from(keys.auth, "base64url").length === 16;
   } catch { return false; }
 }
+
+/** Strip any extraneous properties before storing or matching a validated subscription. */
+export function sanitizeSubscription(s) {
+  if (s.transport === "fcm") return { transport: "fcm", token: s.token };
+  return {
+    ...(s.transport ? { transport: s.transport } : {}),
+    endpoint: s.endpoint,
+    keys: { p256dh: s.keys.p256dh, auth: s.keys.auth },
+  };
+}
+
+function timingSafeStrEq(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+/** Require matching credentials (p256dh + auth or FCM token) before mutating an existing registration. */
+export function subscriptionsMatch(a, b) {
+  if (!a || !b) return false;
+  if (a.transport === "fcm" || b.transport === "fcm") {
+    return a.transport === "fcm" && b.transport === "fcm" && timingSafeStrEq(a.token, b.token);
+  }
+  return a.endpoint === b.endpoint
+    && (a.transport || "webpush") === (b.transport || "webpush")
+    && timingSafeStrEq(a.keys?.p256dh, b.keys?.p256dh)
+    && timingSafeStrEq(a.keys?.auth, b.keys?.auth);
+}
+
 export function endpointKeyOf(s) { return s?.transport === "fcm" ? `fcm:${s.token}` : String(s?.endpoint || ""); }
 
 /** Only numeric provider statuses enter receipts; no error body or endpoint. */

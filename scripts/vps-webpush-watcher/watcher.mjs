@@ -23,7 +23,7 @@ import crypto from "node:crypto";
 import webpush from "web-push";
 import { SimplePool, useWebSocketImplementation } from "nostr-tools/pool";
 import WebSocket from "ws";
-import { validSubscription, endpointKeyOf, createFcmSender, deliveryHttpStatus } from "./delivery.mjs";
+import { validSubscription, sanitizeSubscription, subscriptionsMatch, endpointKeyOf, createFcmSender, deliveryHttpStatus } from "./delivery.mjs";
 import { subscribeWakeBand } from "./relay-subscription.mjs";
 import { freshWake, communityWakeSlugs } from "./wake-policy.mjs";
 
@@ -58,7 +58,11 @@ const connectedAt = Date.now();
 const seenEventIds = new Set();
 
 const REG_TTL_MS = 30 * 24 * 3600 * 1000;   // registrations expire after 30 days idle
-const MAX_TAGS_PER_REGISTER = 200;           // abuse cap
+const MAX_TAGS_PER_REGISTER = 200;           // abuse cap (per-request AND cumulative per endpoint)
+const MAX_ENDPOINTS = 50_000;                // global memory/disk cap
+const MAX_BUCKETS = 10_000;                  // rate-limit map cap
+const MAX_LAST_SENT = 10_000;                // delivery/cooldown dedup cap
+const WAKE_CONCURRENCY = 16;                 // bounded parallel outbound push fan-out
 const MAX_BODY_BYTES = 16 * 1024;
 
 webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE);
@@ -79,28 +83,53 @@ const tagsByEndpoint = new Map();
 const byEndpoint = new Map();
 const lastSent = new Map(); // event + endpoint delivery dedup, plus endpoint test cooldown
 
-function addRegistration(subscription, tags, stored = null) {
+function rememberSent(key, now) {
+  lastSent.set(key, now);
+  if (lastSent.size > MAX_LAST_SENT) lastSent.delete(lastSent.keys().next().value);
+}
+
+function addRegistration(rawSubscription, tags, stored = null) {
+  const subscription = sanitizeSubscription(rawSubscription);
   const key = endpointKeyOf(subscription);
-  if (!key) return 0;
-  const expiresAt = stored?.expiresAt ?? Date.now() + REG_TTL_MS;
+  if (!key) return { ok: false, status: 400, error: "bad endpoint" };
   const previous = byEndpoint.get(key);
-  byEndpoint.set(key, { subscription, expiresAt, registeredAt: previous?.registeredAt ?? stored?.registeredAt ?? Date.now() });
+  if (previous && !stored && !subscriptionsMatch(previous.subscription, subscription)) {
+    return { ok: false, status: 403, error: "credential mismatch" };
+  }
+  if (!previous && !stored && byEndpoint.size >= MAX_ENDPOINTS) {
+    return { ok: false, status: 503, error: "capacity reached" };
+  }
+  const existingSet = tagsByEndpoint.get(key) || new Set();
+  let newCount = 0;
+  for (const tag of new Set(tags)) {
+    if (!existingSet.has(tag)) newCount++;
+  }
+  if (existingSet.size + newCount > MAX_TAGS_PER_REGISTER) {
+    return { ok: false, status: 400, error: "too many tags" };
+  }
+  const expiresAt = stored?.expiresAt ?? Date.now() + REG_TTL_MS;
+  const registeredAt = previous?.registeredAt ?? stored?.registeredAt ?? Date.now();
+  byEndpoint.set(key, { subscription, expiresAt, registeredAt });
   let added = 0;
-  const set = tagsByEndpoint.get(key) || new Set();
   for (const tag of tags) {
     let m = byTag.get(tag);
     if (!m) { m = new Map(); byTag.set(tag, m); }
     if (!m.has(key)) added++;
-    m.set(key, { subscription, expiresAt, registeredAt: m.get(key)?.registeredAt ?? stored?.registeredAt ?? Date.now() });
-    set.add(tag);
+    m.set(key, { subscription, expiresAt, registeredAt: m.get(key)?.registeredAt ?? registeredAt });
+    existingSet.add(tag);
   }
-  tagsByEndpoint.set(key, set);
-  return added;
+  tagsByEndpoint.set(key, existingSet);
+  return { ok: true, added };
 }
 
-function removeRegistration(subscription, tags) {
+function removeRegistration(rawSubscription, tags) {
+  const subscription = sanitizeSubscription(rawSubscription);
   const key = endpointKeyOf(subscription);
-  if (!key) return;
+  if (!key) return { ok: false, status: 400, error: "bad endpoint" };
+  const existing = byEndpoint.get(key);
+  if (existing && !subscriptionsMatch(existing.subscription, subscription)) {
+    return { ok: false, status: 403, error: "credential mismatch" };
+  }
   const set = tagsByEndpoint.get(key);
   for (const tag of tags) {
     const m = byTag.get(tag);
@@ -108,16 +137,18 @@ function removeRegistration(subscription, tags) {
     set?.delete(tag);
   }
   if (set && set.size === 0) { tagsByEndpoint.delete(key); byEndpoint.delete(key); }
+  return { ok: true };
 }
 
 function pruneEndpoint(key) {
   const set = tagsByEndpoint.get(key);
-  if (!set) return;
-  for (const tag of set) {
-    const m = byTag.get(tag);
-    if (m) { m.delete(key); if (m.size === 0) byTag.delete(tag); }
+  if (set) {
+    for (const tag of set) {
+      const m = byTag.get(tag);
+      if (m) { m.delete(key); if (m.size === 0) byTag.delete(tag); }
+    }
+    tagsByEndpoint.delete(key);
   }
-  tagsByEndpoint.delete(key);
   byEndpoint.delete(key);
 }
 
@@ -136,14 +167,20 @@ function expireSweep() {
 }
 
 // ── Persistence (survive restarts). Opaque endpoints + tags only. ──────────
+let persistSeq = 0;
 function persist() {
+  const tmp = `${STORE_PATH}.tmp.${process.pid}.${++persistSeq}`;
   try {
     const rows = [];
     for (const [key, rec] of byEndpoint) {
       rows.push({ subscription: rec.subscription, tags: [...(tagsByEndpoint.get(key) || [])], expiresAt: rec.expiresAt, registeredAt: rec.registeredAt });
     }
-    fs.writeFileSync(STORE_PATH, JSON.stringify({ v: 1, rows }), "utf8");
-  } catch (e) { console.warn("[watcher] persist failed:", e.message); }
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, rows }), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, STORE_PATH);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    console.warn("[watcher] persist failed:", e.message);
+  }
 }
 
 function loadStore() {
@@ -174,29 +211,44 @@ function logWake(line) {
 async function wake(tag, createdAt, eventId) {
   const m = byTag.get(tag);
   if (!m) return;
-  const now = Date.now();
+  const targets = [];
+  const checkNow = Date.now();
   for (const [key, rec] of m) {
-    if (rec.expiresAt <= now || !freshWake(createdAt, connectedAt, rec.registeredAt, now)) continue;
+    if (rec.expiresAt <= checkNow || !freshWake(createdAt, connectedAt, rec.registeredAt, checkNow)) continue;
     const dedupKey = `${eventId} ${key}`;
     if (lastSent.has(dedupKey)) continue;
-    lastSent.set(dedupKey, now);
-    if (lastSent.size > 10000) lastSent.delete(lastSent.keys().next().value);
-    try {
-      // Payload contains only the registered opaque tag and freshness time.
-      let response;
-      if (rec.subscription.transport === "fcm") response = await sendFcm(rec.subscription, undefined, [tag]);
-      else {
-        const payload = JSON.stringify({ wake: 1, sentAt: now, tags: [tag] });
-        response = await webpush.sendNotification(rec.subscription, payload, { TTL: 120, urgency: "high", timeout: 10_000 });
-      }
-      logWake(`wake ${tag.slice(0, 7)} ${rec.subscription.transport || "webpush"} sent ${Date.now() - now}ms http=${deliveryHttpStatus(response)}`);
-    } catch (err) {
-      logWake(`wake ${tag.slice(0, 7)} ${rec.subscription.transport || "webpush"} failed ${Date.now() - now}ms http=${deliveryHttpStatus(err)}`);
-      const code = err?.statusCode;
-      if (code === 404 || code === 410) pruneEndpoint(key); // dead endpoint
-      else console.warn("[watcher] push send error status:", deliveryHttpStatus(err));
-    }
+    rememberSent(dedupKey, checkNow);
+    targets.push([key, rec]);
   }
+  if (targets.length === 0) return;
+
+  let pruned = false;
+  for (let i = 0; i < targets.length; i += WAKE_CONCURRENCY) {
+    const batch = targets.slice(i, i + WAKE_CONCURRENCY);
+    await Promise.allSettled(batch.map(async ([key, rec]) => {
+      const sentAt = Date.now();
+      try {
+        // Payload contains only the registered opaque tag and freshness time.
+        let response;
+        if (rec.subscription.transport === "fcm") response = await sendFcm(rec.subscription, undefined, [tag]);
+        else {
+          const payload = JSON.stringify({ wake: 1, sentAt, tags: [tag] });
+          response = await webpush.sendNotification(rec.subscription, payload, { TTL: 120, urgency: "high", timeout: 10_000 });
+        }
+        logWake(`wake ${tag.slice(0, 7)} ${rec.subscription.transport || "webpush"} sent ${Date.now() - sentAt}ms http=${deliveryHttpStatus(response)}`);
+      } catch (err) {
+        logWake(`wake ${tag.slice(0, 7)} ${rec.subscription.transport || "webpush"} failed ${Date.now() - sentAt}ms http=${deliveryHttpStatus(err)}`);
+        const code = err?.statusCode;
+        if (code === 404 || code === 410) {
+          pruneEndpoint(key); // dead endpoint
+          pruned = true;
+        } else {
+          console.warn("[watcher] push send error status:", deliveryHttpStatus(err));
+        }
+      }
+    }));
+  }
+  if (pruned) persist();
 }
 
 // ── Nostr subscription (broad band, match #w locally) ──────────────────────
@@ -204,7 +256,7 @@ async function wake(tag, createdAt, eventId) {
 // than putting thousands of #w values in the filter) is simpler and more robust:
 // registrations change constantly, and re-issuing REQs on every change would
 // thrash the relay. We only ever MATCH on tags; we never store the event.
-const pool = new SimplePool();
+const pool = new SimplePool({ enablePing: true, enableReconnect: true });
 let sub = null;
 let relayReady = false;
 
@@ -230,8 +282,24 @@ function startNostr() {
 
 // ── HTTP API (register / unregister / health) ──────────────────────────────
 const buckets = new Map(); // ip -> { tokens, ts }
+function clientIp(req) {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    // Behind a single trusted reverse proxy (Caddy), the rightmost entry is
+    // the proxy-appended peer IP; leftmost entries are client-spoofable.
+    const parts = xff.split(",").map(s => s.trim()).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return String(req.socket.remoteAddress || "");
+}
 function rateOk(ip) {
   const now = Date.now();
+  if (!buckets.has(ip) && buckets.size >= MAX_BUCKETS) {
+    for (const [k, rec] of buckets) {
+      if (now - rec.ts > 60_000) buckets.delete(k);
+    }
+    while (buckets.size >= MAX_BUCKETS) buckets.delete(buckets.keys().next().value);
+  }
   const b = buckets.get(ip) || { tokens: 30, ts: now };
   b.tokens = Math.min(30, b.tokens + (now - b.ts) / 1000); // ~1/s refill, burst 30
   b.ts = now;
@@ -252,7 +320,16 @@ function readJson(req) {
   return new Promise((resolve, reject) => {
     let n = 0; const chunks = [];
     req.on("data", c => { n += c.length; if (n > MAX_BODY_BYTES) { reject(new Error("too big")); req.destroy(); } else chunks.push(c); });
-    req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); } catch (e) { reject(e); } });
+    req.on("end", () => {
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          reject(new Error("expected JSON object"));
+          return;
+        }
+        resolve(parsed);
+      } catch (e) { reject(e); }
+    });
     req.on("error", reject);
   });
 }
@@ -263,57 +340,67 @@ function validTags(v) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const origin = req.headers.origin;
-  cors(res, origin);
-  if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+  try {
+    const origin = req.headers.origin;
+    cors(res, origin);
+    if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
 
-  if (req.method === "GET" && req.url === "/health") {
-    res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ ok: true, endpoints: tagsByEndpoint.size, tags: byTag.size, relays: RELAYS.length, connectedRelays: [...pool.listConnectionStatus().values()].filter(Boolean).length, relayReady }));
-  }
-
-  if (req.method === "POST" && req.url === "/test") {
-    const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",")[0];
-    if (!rateOk(ip)) { res.writeHead(429); return res.end(); }
-    let body;
-    try { body = await readJson(req); } catch { res.writeHead(400); return res.end(); }
-    if (!validSubscription(body.endpoint, PUSH_ENDPOINT_HOSTS) || !/^[a-f0-9]{32}$/.test(body.nonce || "")) {
-      res.writeHead(400); return res.end();
+    if (req.method === "GET" && req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ ok: true, endpoints: tagsByEndpoint.size, tags: byTag.size, relays: RELAYS.length, connectedRelays: [...pool.listConnectionStatus().values()].filter(Boolean).length, relayReady }));
     }
-    const key = endpointKeyOf(body.endpoint);
-    const rec = byEndpoint.get(key);
-    if (!rec || rec.expiresAt <= Date.now() || JSON.stringify(rec.subscription) !== JSON.stringify(body.endpoint)) {
-      res.writeHead(404); return res.end();
-    }
-    const cooldown = `test ${key}`;
-    if (Date.now() - (lastSent.get(cooldown) || 0) < 30_000) { res.writeHead(429); return res.end(); }
-    lastSent.set(cooldown, Date.now());
-    try {
-      if (rec.subscription.transport === "fcm") await sendFcm(rec.subscription, body.nonce);
-      else await webpush.sendNotification(rec.subscription,
-        JSON.stringify({ wake: 1, sentAt: Date.now(), test: body.nonce }),
-        { TTL: 30, urgency: "high", timeout: 10_000 });
-      res.writeHead(204);
-    } catch { res.writeHead(502); }
-    return res.end();
-  }
 
-  if (req.method === "POST" && (req.url === "/register" || req.url === "/unregister")) {
-    const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").toString().split(",")[0].trim();
-    if (!rateOk(ip)) { res.writeHead(429); return res.end("slow down"); }
-    let body;
-    try { body = await readJson(req); } catch { res.writeHead(400); return res.end("bad body"); }
-    if (!validSubscription(body.endpoint, PUSH_ENDPOINT_HOSTS) || !validTags(body.tags)) { res.writeHead(400); return res.end("bad fields"); }
-    if (req.url === "/register" && body.endpoint.transport === "fcm" && !process.env.FCM_SERVICE_ACCOUNT_FILE) {
-      res.writeHead(503); return res.end("transport unavailable");
+    if (req.method === "POST" && req.url === "/test") {
+      const ip = clientIp(req);
+      if (!rateOk(ip)) { res.writeHead(429); return res.end(); }
+      let body;
+      try { body = await readJson(req); } catch { res.writeHead(400); return res.end(); }
+      if (!validSubscription(body.endpoint, PUSH_ENDPOINT_HOSTS) || !/^[a-f0-9]{32}$/.test(body.nonce || "")) {
+        res.writeHead(400); return res.end();
+      }
+      const subClean = sanitizeSubscription(body.endpoint);
+      const key = endpointKeyOf(subClean);
+      const rec = byEndpoint.get(key);
+      if (!rec || rec.expiresAt <= Date.now() || !subscriptionsMatch(rec.subscription, subClean)) {
+        res.writeHead(404); return res.end();
+      }
+      const cooldown = `test ${key}`;
+      const now = Date.now();
+      if (now - (lastSent.get(cooldown) || 0) < 30_000) { res.writeHead(429); return res.end(); }
+      rememberSent(cooldown, now);
+      try {
+        if (rec.subscription.transport === "fcm") await sendFcm(rec.subscription, body.nonce);
+        else await webpush.sendNotification(rec.subscription,
+          JSON.stringify({ wake: 1, sentAt: Date.now(), test: body.nonce }),
+          { TTL: 30, urgency: "high", timeout: 10_000 });
+        res.writeHead(204);
+      } catch { res.writeHead(502); }
+      return res.end();
     }
-    if (req.url === "/register") addRegistration(body.endpoint, body.tags);
-    else removeRegistration(body.endpoint, body.tags);
-    persist();
-    res.writeHead(204); return res.end();
-  }
 
-  res.writeHead(404); res.end("not found");
+    if (req.method === "POST" && (req.url === "/register" || req.url === "/unregister")) {
+      const ip = clientIp(req);
+      if (!rateOk(ip)) { res.writeHead(429); return res.end("slow down"); }
+      let body;
+      try { body = await readJson(req); } catch { res.writeHead(400); return res.end("bad body"); }
+      if (!validSubscription(body.endpoint, PUSH_ENDPOINT_HOSTS) || !validTags(body.tags)) { res.writeHead(400); return res.end("bad fields"); }
+      if (req.url === "/register" && body.endpoint.transport === "fcm" && !process.env.FCM_SERVICE_ACCOUNT_FILE) {
+        res.writeHead(503); return res.end("transport unavailable");
+      }
+      const outcome = req.url === "/register"
+        ? addRegistration(body.endpoint, body.tags)
+        : removeRegistration(body.endpoint, body.tags);
+      if (!outcome.ok) { res.writeHead(outcome.status); return res.end(outcome.error); }
+      persist();
+      res.writeHead(204); return res.end();
+    }
+
+    res.writeHead(404); res.end("not found");
+  } catch (err) {
+    console.warn("[watcher] unexpected request error:", err?.message || "unknown");
+    if (!res.headersSent) res.writeHead(500);
+    if (!res.writableEnded) res.end("internal error");
+  }
 });
 
 // ── Boot ────────────────────────────────────────────────────────────────────

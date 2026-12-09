@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {finalizeEvent} from 'nostr-tools/pure';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -27,6 +27,7 @@ await writeFile(path.join(temp, 'push.mjs'), `import {appendFile} from 'node:fs/
   async sendNotification(subscription, payload) {
     if (!JSON.parse(payload).test && !JSON.parse(payload).wake) throw Error('Expected opaque wake');
     if (subscription.endpoint.endsWith('/failure429')) throw Object.assign(Error('private provider body'), {statusCode:429});
+    if (subscription.endpoint.endsWith('/gone410')) throw Object.assign(Error('gone'), {statusCode:410});
     if (subscription.endpoint.endsWith('/timeout')) throw Error('private provider body');
     await appendFile(${JSON.stringify(wakes)}, payload + '\\n');
     return {statusCode:201};
@@ -153,7 +154,58 @@ try {
   await writeFile(store, JSON.stringify(saved));
   await start();
   assert.equal(await post('test', testBody), 404, 'expired endpoint-only records are not restored');
-  console.log('PASS actual signed JOIN community wake; endpoint-only registration, delivery, persistence, expiry, unregister and tag cap');
+
+  // H10 hardening checks:
+  // 1. Non-object JSON bodies (null, [], string) return 400 and never crash the watcher.
+  for (const route of ['register', 'unregister', 'test']) {
+    for (const raw of ['null', '[]', '"hello"']) {
+      const r = await fetch(`${base}/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: raw });
+      assert.equal(r.status, 400, `${route} rejects non-object JSON ${raw}`);
+      await r.text();
+    }
+  }
+  assert.equal((await fetch(`${base}/health`)).status, 200, 'watcher stays alive after malformed JSON');
+
+  // 2. Oversized endpoint URL (>2048 chars) is rejected.
+  const hugeEndpoint = { ...endpoint, endpoint: `https://ntfy.sh/${'a'.repeat(2050)}` };
+  assert.equal(await post('register', { endpoint: hugeEndpoint, tags: [] }), 400, 'oversized endpoint URL rejected');
+
+  // 3. Extra fields are stripped on persist, and store permissions are 0o600.
+  const noisyEndpoint = { ...endpoint, extraSecret: 'must-not-persist', keys: { ...endpoint.keys, extra: 123 } };
+  assert.equal(await post('register', { endpoint: noisyEndpoint, tags: ['tag-clean'] }), 204);
+  const storeAfterClean = JSON.parse(await readFile(store, 'utf8'));
+  assert.equal(storeAfterClean.rows[0].subscription.extraSecret, undefined, 'extra top-level fields stripped');
+  assert.equal(storeAfterClean.rows[0].subscription.keys.extra, undefined, 'extra key fields stripped');
+  assert.equal((await stat(store)).mode & 0o777, 0o600, 'store written with 0600 permissions');
+
+  // 4. Credential mismatch on /register or /unregister returns 403 and preserves existing registration.
+  const wrongKeyEndpoint = {
+    ...endpoint,
+    keys: { p256dh: Buffer.alloc(65, 9).toString('base64url'), auth: Buffer.alloc(16, 9).toString('base64url') },
+  };
+  assert.equal(await post('unregister', { endpoint: wrongKeyEndpoint, tags: ['tag-clean'] }), 403, 'wrong keys cannot unregister');
+  assert.equal(await post('register', { endpoint: wrongKeyEndpoint, tags: ['hijack'] }), 403, 'wrong keys cannot overwrite');
+
+  // 5. Cumulative >200 tags across multiple /register calls is rejected so restarts never drop the endpoint.
+  assert.equal(await post('register', { endpoint, tags: Array.from({ length: 199 }, (_, i) => `cum-${i}`) }), 204);
+  assert.equal(await post('register', { endpoint, tags: ['cum-overflow-201'] }), 400, '201st cumulative tag rejected');
+  assert.equal(await post('unregister', { endpoint, tags: ['tag-clean', ...Array.from({ length: 199 }, (_, i) => `cum-${i}`)] }), 204);
+
+  // 6. 410 Gone prunes dead endpoint AND persists removal to disk.
+  const goneEndpoint = { ...endpoint, endpoint: 'https://ntfy.sh/gone410' };
+  assert.equal(await post('register', { endpoint: goneEndpoint, tags: ['gone-tag'] }), 204);
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  const goneEvent = finalizeEvent({ kind: 38108, created_at: Math.floor(Date.now() / 1000), tags: [['d', 'gone-trade'], ['w', 'gone-tag']], content: 'wake' }, new Uint8Array(32).fill(44));
+  for (const [socket, id] of subscriptions) if (socket.readyState === 1) socket.send(JSON.stringify(['EVENT', id, goneEvent]));
+  let gonePersisted = false;
+  for (let i = 0; i < 20; i++) {
+    const disk = JSON.parse(await readFile(store, 'utf8'));
+    if (!disk.rows.some(r => r.subscription.endpoint === goneEndpoint.endpoint)) { gonePersisted = true; break; }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert(gonePersisted, '410 Gone prunes dead endpoint and persists removal to disk');
+
+  console.log('PASS actual signed JOIN community wake; endpoint-only registration, delivery, persistence, expiry, unregister, tag cap and H10 hardening');
 } finally {
   await stop();
   for (const socket of relay.clients) socket.terminate();
