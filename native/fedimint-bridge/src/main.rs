@@ -485,6 +485,63 @@ enum PayTerminal {
 /// confirmed `Refunded`/`Canceled` ⇒ refunded, and EVERYTHING ambiguous (incl.
 /// `UnexpectedError`, stream end, timeout) ⇒ `None` ⇒ inflight (never re-pay).
 /// Mirrors the browser SDK's `payStateCodedError`.
+async fn watch_internal_pay_stream(
+    mut stream: impl futures::Stream<Item = InternalPayState> + Unpin,
+) -> Option<PayTerminal> {
+    while let Some(state) = stream.next().await {
+        match state {
+            InternalPayState::Preimage(_) => {
+                return Some(PayTerminal::Settled { preimage: None });
+            }
+            InternalPayState::RefundSuccess { error, .. } => {
+                return Some(PayTerminal::Refunded {
+                    error: format!("internal payment refunded: {error:?}"),
+                });
+            }
+            // Refund/funding errors are NOT a confirmed sats-back, and an
+            // unexpected error is ambiguous ⇒ inflight (never re-pay).
+            InternalPayState::RefundError { .. }
+            | InternalPayState::FundingFailed { .. }
+            | InternalPayState::UnexpectedError(_) => return None,
+            InternalPayState::Funding => {}
+        }
+    }
+    None
+}
+
+async fn watch_external_pay_stream(
+    mut stream: impl futures::Stream<Item = LnPayState> + Unpin,
+) -> Option<PayTerminal> {
+    while let Some(state) = stream.next().await {
+        match state {
+            LnPayState::Success { preimage } => {
+                return Some(PayTerminal::Settled {
+                    preimage: Some(preimage),
+                });
+            }
+            LnPayState::Refunded { gateway_error } => {
+                return Some(PayTerminal::Refunded {
+                    error: format!("payment refunded by gateway: {gateway_error:?}"),
+                });
+            }
+            LnPayState::Canceled => {
+                return Some(PayTerminal::Refunded {
+                    error: "payment canceled before send".to_string(),
+                });
+            }
+            // `UnexpectedError` is the ambiguous case — it also fires when
+            // a SETTLED payment's change reclaim failed — so never treat
+            // it as refunded. Non-terminal states keep waiting.
+            LnPayState::UnexpectedError { .. } => return None,
+            LnPayState::Created
+            | LnPayState::Funded { .. }
+            | LnPayState::WaitingForRefund { .. }
+            | LnPayState::AwaitingChange => {}
+        }
+    }
+    None
+}
+
 async fn watch_outgoing_pay(
     ln: &LightningClientModule,
     is_internal: bool,
@@ -492,57 +549,36 @@ async fn watch_outgoing_pay(
 ) -> Option<PayTerminal> {
     let watch = async {
         if is_internal {
-            let mut stream = ln.subscribe_internal_pay(operation_id).await.ok()?.into_stream();
-            while let Some(state) = stream.next().await {
-                match state {
-                    InternalPayState::Preimage(_) => {
-                        return Some(PayTerminal::Settled { preimage: None });
-                    }
-                    InternalPayState::RefundSuccess { error, .. } => {
-                        return Some(PayTerminal::Refunded {
-                            error: format!("internal payment refunded: {error:?}"),
-                        });
-                    }
-                    // Refund/funding errors are NOT a confirmed sats-back, and an
-                    // unexpected error is ambiguous ⇒ inflight (never re-pay).
-                    InternalPayState::RefundError { .. }
-                    | InternalPayState::FundingFailed { .. }
-                    | InternalPayState::UnexpectedError(_) => return None,
-                    InternalPayState::Funding => {}
-                }
-            }
-            None
+            let stream = ln.subscribe_internal_pay(operation_id).await.ok()?.into_stream();
+            watch_internal_pay_stream(stream).await
         } else {
-            let mut stream = ln.subscribe_ln_pay(operation_id).await.ok()?.into_stream();
-            while let Some(state) = stream.next().await {
-                match state {
-                    LnPayState::Success { preimage } => {
-                        return Some(PayTerminal::Settled {
-                            preimage: Some(preimage),
-                        });
-                    }
-                    LnPayState::Refunded { gateway_error } => {
-                        return Some(PayTerminal::Refunded {
-                            error: format!("payment refunded by gateway: {gateway_error:?}"),
-                        });
-                    }
-                    LnPayState::Canceled => {
-                        return Some(PayTerminal::Refunded {
-                            error: "payment canceled before send".to_string(),
-                        });
-                    }
-                    // `UnexpectedError` is the ambiguous case — it also fires when
-                    // a SETTLED payment's change reclaim failed — so never treat
-                    // it as refunded. Non-terminal states keep waiting.
-                    LnPayState::UnexpectedError { .. } => return None,
-                    LnPayState::Created
-                    | LnPayState::Funded { .. }
-                    | LnPayState::WaitingForRefund { .. }
-                    | LnPayState::AwaitingChange => {}
-                }
-            }
-            None
+            let stream = ln.subscribe_ln_pay(operation_id).await.ok()?.into_stream();
+            watch_external_pay_stream(stream).await
         }
+    };
+    match tokio::time::timeout(PAY_AWAIT_TIMEOUT, watch).await {
+        Ok(terminal) => terminal,
+        Err(_) => None,
+    }
+}
+
+/// Reconcile an outgoing payment whose `PayType` (external vs same-federation
+/// internal) is not known to the caller. Tries the external pay-state stream
+/// first, then falls back to the internal pay-state stream; if neither stream
+/// can be subscribed or no terminal is reached before timeout, returns `None`
+/// (`inflight`, fail-safe).
+async fn watch_outgoing_pay_any(
+    ln: &LightningClientModule,
+    operation_id: OperationId,
+) -> Option<PayTerminal> {
+    let watch = async {
+        if let Ok(sub) = ln.subscribe_ln_pay(operation_id).await {
+            return watch_external_pay_stream(sub.into_stream()).await;
+        }
+        if let Ok(sub) = ln.subscribe_internal_pay(operation_id).await {
+            return watch_internal_pay_stream(sub.into_stream()).await;
+        }
+        None
     };
     match tokio::time::timeout(PAY_AWAIT_TIMEOUT, watch).await {
         Ok(terminal) => terminal,
@@ -934,14 +970,15 @@ impl Bridge {
         let path = self.gateway_health_path();
         match serde_json::to_vec_pretty(&file) {
             Ok(bytes) => {
-                // Write-then-rename so a crash mid-write can't leave a truncated
-                // file that the next start would report as malformed.
-                let tmp = path.with_extension("json.tmp");
+                // Write-then-rename with a unique temp filename so concurrent
+                // writers can't clobber each other or leave a truncated file.
+                let tmp = unique_tmp_path(&path);
                 if let Err(error) = tokio::fs::write(&tmp, &bytes).await {
                     eprintln!("gateway-health: couldn't write {}: {error:#}", tmp.display());
                     return;
                 }
                 if let Err(error) = tokio::fs::rename(&tmp, &path).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
                     eprintln!("gateway-health: couldn't replace {}: {error:#}", path.display());
                 }
             }
@@ -1046,15 +1083,16 @@ impl Bridge {
 
     async fn join_invite(&self, invite_code: InviteCode) -> Result<ClientHandleArc> {
         let (builder, db) = self.client_builder().await?;
-        let mnemonic = load_or_generate_mnemonic(&db).await?;
         let connectors = self.connectors().await?;
-        let root_secret = root_secret_from_mnemonic(&mnemonic);
 
         let client = tokio::time::timeout(FEDERATION_JOIN_TIMEOUT, async move {
-            builder
+            let preview = builder
                 .preview(connectors, &invite_code)
                 .await
-                .context("failed to preview federation invite")?
+                .context("failed to preview federation invite")?;
+            let mnemonic = load_or_generate_mnemonic(&db).await?;
+            let root_secret = root_secret_from_mnemonic(&mnemonic);
+            preview
                 .join(db, root_secret)
                 .await
                 .context("failed to join federation")
@@ -1096,21 +1134,34 @@ impl Bridge {
             InviteCode::from_str(invite_code).context("invalid federation invite code")?;
         let requested_federation_id = invite_code.federation_id();
 
-        match self.open().await {
-            Ok(client) => {
-                let existing_federation_id = client.federation_id();
-                if existing_federation_id != requested_federation_id {
-                    bail!(
-                        "existing Fedimint client database is initialized for federation {existing_federation_id}, but requested invite is for federation {requested_federation_id}; reset local state before switching federations"
-                    );
-                }
-                Ok(client)
-            }
-            Err(open_err) => self
-                .join_invite(invite_code)
+        let has_existing_secret = if self.local_client_db_present().await {
+            let db = load_database(&self.data_dir).await?;
+            let secret = Client::load_decodable_client_secret_opt::<Vec<u8>>(&db)
                 .await
-                .with_context(|| format!("open failed before join attempt: {open_err:#}")),
+                .context("failed to inspect existing client secret")?;
+            drop(db);
+            secret.is_some()
+        } else {
+            false
+        };
+
+        if has_existing_secret {
+            // Fail closed: an existing client secret in client.db must NEVER
+            // fall through to join_invite on timeout, RocksDB lock, or open
+            // failure.
+            let client = self.open().await.context(
+                "existing Fedimint wallet database could not be opened; refusing to overwrite or re-join",
+            )?;
+            let existing_federation_id = client.federation_id();
+            if existing_federation_id != requested_federation_id {
+                bail!(
+                    "existing Fedimint client database is initialized for federation {existing_federation_id}, but requested invite is for federation {requested_federation_id}; reset local state before switching federations"
+                );
+            }
+            return Ok(client);
         }
+
+        self.join_invite(invite_code).await
     }
 
     async fn reset_local_state(&self) -> Result<()> {
@@ -1691,11 +1742,10 @@ impl Bridge {
         operation_id: OperationId,
     ) -> Result<serde_json::Value> {
         let ln = client.get_first_module::<LightningClientModule>()?;
-        // Claim payouts are EXTERNAL Lightning sends (the seller pays an external
-        // NWC/LNURL invoice), so reconcile via the external pay-state stream. An
-        // internal op (or any subscribe error) reaches no terminal here ⇒
+        // Reconcile both external Lightning sends and same-federation internal
+        // payments; any unsubscribable or non-terminal op still resolves to
         // `inflight` (fail-safe: keep the submitted record, never re-pay).
-        let terminal = watch_outgoing_pay(&ln, false, operation_id).await;
+        let terminal = watch_outgoing_pay_any(&ln, operation_id).await;
         if terminal.is_none() {
             eprintln!("pay-outcome: {operation_id:?} not yet at a fund-safe terminal (inflight)");
         }
@@ -1798,7 +1848,7 @@ impl Bridge {
         let mut refunded_op: Option<OperationId> = None;
         let mut inflight_op: Option<OperationId> = None;
         for operation_id in matches {
-            match watch_outgoing_pay(&ln, false, operation_id).await {
+            match watch_outgoing_pay_any(&ln, operation_id).await {
                 Some(PayTerminal::Settled { .. }) => {
                     eprintln!(
                         "pay-outcome-by-escrow: {escrow_id} -> settled via {operation_id:?}"
@@ -2140,14 +2190,18 @@ impl Bridge {
     }
 }
 
-#[derive(Clone)]
-struct AppState {
-    bridge: Bridge,
-    client: Arc<Mutex<Option<ClientHandleArc>>>,
+struct ClientSlot {
+    client: Option<ClientHandleArc>,
     /// Database directory selected by the active client. The base directory is
     /// retained as the legacy/first federation; bonded arbiters get one sibling
     /// directory per additional federation.
-    active_data_dir: Arc<Mutex<PathBuf>>,
+    active_data_dir: PathBuf,
+}
+
+#[derive(Clone)]
+struct AppState {
+    bridge: Bridge,
+    slot: Arc<Mutex<ClientSlot>>,
     discovery: Arc<Mutex<DiscoveryProbe>>,
     /// When set, every route requires `Authorization: Bearer <token>`.
     /// None keeps the historical open-localhost behavior.
@@ -2155,14 +2209,18 @@ struct AppState {
 }
 
 /// Byte-wise constant-time equality: examines every byte regardless of where
-/// the first mismatch sits, so response timing can't binary-search the token.
-/// The length check short-circuits, which leaks only the token's length —
-/// harmless for the high-entropy random tokens this protects.
+/// the first mismatch sits, using `black_box` barriers so LLVM cannot fold the
+/// loop into a short-circuiting comparison. The length check short-circuits,
+/// which leaks only the token's length — harmless for high-entropy tokens.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Bearer-token gate for remote-bridge deployments. With no token configured
@@ -2360,10 +2418,13 @@ async fn serve_bridge(
         None => DiscoveryProbe::skipped("no PKARR resolver configured"),
     };
     let auth_enabled = auth_token.is_some();
+    let initial_data_dir = bridge.data_dir.clone();
     let state = AppState {
-        active_data_dir: Arc::new(Mutex::new(bridge.data_dir.clone())),
         bridge,
-        client: Arc::new(Mutex::new(None)),
+        slot: Arc::new(Mutex::new(ClientSlot {
+            client: None,
+            active_data_dir: initial_data_dir,
+        })),
         discovery: Arc::new(Mutex::new(initial_probe)),
         auth_token,
     };
@@ -2382,8 +2443,7 @@ async fn serve_bridge(
     }
 
     if let Some(invite_code) = invite_code {
-        let client = state.bridge.open_or_join(&invite_code).await?;
-        *state.client.lock().await = Some(client);
+        state.join(&invite_code).await?;
     }
 
     // CORS: exact-origin allowlist when configured (the remote "friend
@@ -2461,20 +2521,43 @@ async fn serve_bridge(
 
 impl AppState {
     async fn client(&self) -> Result<ClientHandleArc> {
-        let mut guard = self.client.lock().await;
-        if let Some(client) = guard.as_ref() {
+        let mut slot = self.slot.lock().await;
+        if let Some(client) = slot.client.as_ref() {
             return Ok(client.clone());
         }
 
-        let client = self.bridge.open().await?;
-        *guard = Some(client.clone());
+        let client = self
+            .bridge
+            .with_data_dir(slot.active_data_dir.clone())
+            .open()
+            .await?;
+        slot.client = Some(client.clone());
         Ok(client)
     }
 
     async fn join(&self, invite_code: &str) -> Result<ClientHandleArc> {
-        let client = self.bridge.open_or_join(invite_code).await?;
-        *self.client.lock().await = Some(client.clone());
-        *self.active_data_dir.lock().await = self.bridge.data_dir.clone();
+        let invite = InviteCode::from_str(invite_code)
+            .context("invalid federation invite code")?;
+        let requested_federation_id = invite.federation_id();
+
+        let mut slot = self.slot.lock().await;
+        if let Some(existing) = slot.client.as_ref() {
+            let existing_federation_id = existing.federation_id();
+            if existing_federation_id == requested_federation_id {
+                return Ok(existing.clone());
+            }
+            bail!(
+                "active Fedimint client is already open for federation {existing_federation_id}, but requested invite is for federation {requested_federation_id}; reset or switch before changing federations"
+            );
+        }
+
+        let target_dir = slot.active_data_dir.clone();
+        let client = self
+            .bridge
+            .with_data_dir(target_dir)
+            .open_or_join(invite_code)
+            .await?;
+        slot.client = Some(client.clone());
         Ok(client)
     }
 
@@ -2486,14 +2569,25 @@ impl AppState {
             bail!("federation id contains characters unsafe for a local storage path");
         }
 
-        let current = self.client().await?;
+        let mut slot = self.slot.lock().await;
+        let current = if let Some(existing) = slot.client.as_ref() {
+            existing.clone()
+        } else {
+            let opened = self
+                .bridge
+                .with_data_dir(slot.active_data_dir.clone())
+                .open()
+                .await?;
+            slot.client = Some(opened.clone());
+            opened
+        };
         let current_id = current.federation_id().to_string();
         if current_id == target_id {
             return Ok(current);
         }
 
         let mut routes = self.load_arbiter_routes().await;
-        let active_dir = self.active_data_dir.lock().await.clone();
+        let active_dir = slot.active_data_dir.clone();
         routes.insert(current_id, self.route_for_path(&active_dir));
         let target_route = routes
             .get(&target_id)
@@ -2505,8 +2599,8 @@ impl AppState {
 
         routes.insert(target_id, target_route);
         self.save_arbiter_routes(&routes).await?;
-        *self.client.lock().await = Some(client.clone());
-        *self.active_data_dir.lock().await = target_dir;
+        slot.client = Some(client.clone());
+        slot.active_data_dir = target_dir;
         Ok(client)
     }
 
@@ -2524,7 +2618,10 @@ impl AppState {
         }
         let relative = Path::new(route);
         if relative.is_absolute()
-            || relative.components().any(|part| matches!(part, std::path::Component::ParentDir))
+            || relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
         {
             bail!("invalid arbiter federation storage route");
         }
@@ -2542,16 +2639,20 @@ impl AppState {
     async fn save_arbiter_routes(&self, routes: &BTreeMap<String, String>) -> Result<()> {
         tokio::fs::create_dir_all(&self.bridge.data_dir).await?;
         let path = self.bridge.data_dir.join(ARBITER_FEDERATION_ROUTES_FILE);
-        let temp = self.bridge.data_dir.join(format!("{ARBITER_FEDERATION_ROUTES_FILE}.tmp"));
+        let temp = unique_tmp_path(&path);
         tokio::fs::write(&temp, serde_json::to_vec(routes)?).await?;
-        tokio::fs::rename(&temp, &path).await?;
+        if let Err(err) = tokio::fs::rename(&temp, &path).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(err.into());
+        }
         Ok(())
     }
 
     async fn reset(&self) -> Result<()> {
-        let stale_client = self.client.lock().await.take();
+        let mut slot = self.slot.lock().await;
+        let stale_client = slot.client.take();
         drop(stale_client);
-        let active_dir = self.active_data_dir.lock().await.clone();
+        let active_dir = slot.active_data_dir.clone();
         self.bridge.with_data_dir(active_dir).reset_local_state().await
     }
 }
@@ -2605,8 +2706,16 @@ fn truncate_detail(message: &str) -> String {
 }
 
 async fn api_health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let joined =
-        state.client.lock().await.is_some() || state.bridge.local_client_db_present().await;
+    let (has_client, active_dir) = {
+        let slot = state.slot.lock().await;
+        (slot.client.is_some(), slot.active_data_dir.clone())
+    };
+    let joined = has_client
+        || state
+            .bridge
+            .with_data_dir(active_dir)
+            .local_client_db_present()
+            .await;
     let discovery = state.discovery.lock().await.clone();
     Json(json!({
         "ok": true,
@@ -2957,15 +3066,32 @@ async fn load_database(data_dir: &Path) -> Result<Database> {
         .into())
 }
 
+static TMP_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_tmp_path(target: &Path) -> PathBuf {
+    let seq = TMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".to_owned());
+    target.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()))
+}
+
 async fn load_or_generate_mnemonic(db: &Database) -> Result<Mnemonic> {
-    if let Ok(entropy) = Client::load_decodable_client_secret::<Vec<u8>>(db).await {
-        Mnemonic::from_entropy(&entropy).context("invalid stored mnemonic entropy")
-    } else {
-        let mnemonic = Bip39RootSecretStrategy::<12>::random(&mut thread_rng());
-        Client::store_encodable_client_secret(db, mnemonic.to_entropy())
-            .await
-            .context("failed to store client secret")?;
-        Ok(mnemonic)
+    match Client::load_decodable_client_secret_opt::<Vec<u8>>(db)
+        .await
+        .context("failed to load client secret")?
+    {
+        Some(entropy) => {
+            Mnemonic::from_entropy(&entropy).context("invalid stored mnemonic entropy")
+        }
+        None => {
+            let mnemonic = Bip39RootSecretStrategy::<12>::random(&mut thread_rng());
+            Client::store_encodable_client_secret(db, mnemonic.to_entropy())
+                .await
+                .context("failed to store client secret")?;
+            Ok(mnemonic)
+        }
     }
 }
 
