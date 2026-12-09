@@ -1487,6 +1487,23 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
   // loadEscrow work while still allowing a later settled-relay re-heal.
   const discoveryInFlightRef = useRef<Promise<number> | null>(null);
   const publicListingsSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const balanceIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const expiryIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const sentinelIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const clearSessionIntervals = useCallback(() => {
+    if (balanceIntervalRef.current) {
+      clearInterval(balanceIntervalRef.current);
+      balanceIntervalRef.current = null;
+    }
+    if (expiryIntervalRef.current) {
+      clearInterval(expiryIntervalRef.current);
+      expiryIntervalRef.current = null;
+    }
+    if (sentinelIntervalRef.current) {
+      clearInterval(sentinelIntervalRef.current);
+      sentinelIntervalRef.current = null;
+    }
+  }, []);
   const publicListingHydrationsPendingRef = useRef(0);
   const fedimintRef = useRef<FedimintClient | null>(null);
   const bridgeRef = useRef<EscrowFedimintBridge | null>(null);
@@ -1955,8 +1972,11 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
 
       // Connecting/hydrating is not a trade event: quiet sign-in stays quiet.
 
+      clearSessionIntervals();
+
       // Start periodic balance refresh — every 30 seconds
-      const balanceInterval = setInterval(() => {
+      balanceIntervalRef.current = setInterval(() => {
+        if (!mountedRef.current) return;
         refreshBalanceRef.current?.().catch(() => {});
       }, 30_000);
 
@@ -1966,8 +1986,8 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
       // to open the specific trade. The client-side guard inside
       // maybeAutoRefundExpired filters by role + vote-state, so this
       // is safe to call broadly.
-      const expiryInterval = setInterval(async () => {
-        if (!clientRef.current) return;
+      expiryIntervalRef.current = setInterval(async () => {
+        if (!mountedRef.current || !clientRef.current) return;
         const escrowClient = clientRef.current;
         const now = Math.floor(Date.now() / 1000);
         void escrowClient.maybeAutoRefundChama(now).catch(() => {});
@@ -1995,8 +2015,6 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
           }
         }
       }, 60_000);
-      // Store interval for cleanup
-      (clientRef as any)._expiryInterval = expiryInterval;
 
       // ── v0.1.67: Mechanism B sentinel ─────────────────────────────
       //
@@ -2022,7 +2040,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
       const alreadyAttempted = (escrowId: string, healKind: string): boolean =>
         sentinelDedup.get(escrowId)?.has(healKind) ?? false;
 
-      const sentinelInterval = setInterval(async () => {
+      sentinelIntervalRef.current = setInterval(async () => {
         if (!mountedRef.current) return;
         if (!clientRef.current || !signerRef.current) return;
         const escrowClient = clientRef.current;
@@ -2092,7 +2110,6 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
 
         console.log(`[chama] sentinel: scanned ${scanned} escrows, ${heals} heals`);
       }, 5 * 60_000);
-      (clientRef as any)._sentinelInterval = sentinelInterval;
 
       // Auto-reload saved escrows — wait for relays to connect first
       const savedIds = getSavedEscrowIds(pubkey);
@@ -2101,12 +2118,14 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
         // Wait for at least 2 relays to connect (up to 5 seconds)
         let waited = 0;
         while (waited < 5000) {
+          if (!mountedRef.current || clientRef.current !== connectedClient) return;
           const connectedCount = [...(client as any).relayManager.relays.values()]
             .filter((r: any) => r.status === "connected").length;
           if (connectedCount >= 2) break;
           await new Promise(r => setTimeout(r, 500));
           waited += 500;
         }
+        if (!mountedRef.current || clientRef.current !== connectedClient) return;
         const finalConnected = [...(client as any).relayManager.relays.values()]
           .filter((r: any) => r.status === "connected").length;
         console.log(`[chama] Reloading ${savedIds.length} saved escrow(s) with ${finalConnected} relays connected...`);
@@ -2123,6 +2142,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
         // the WebView subscription ceiling while making boot time bounded by
         // relay batches rather than total history length.
         await mapPool(prioritizedSavedIds.slice(0, MAX_SAVED_ESCROW_IDS), HEAL_CONCURRENCY, async (id) => {
+          if (!mountedRef.current || clientRef.current !== connectedClient) return;
           try {
             const loaded = await connectedClient.loadEscrow(id);
             if (loaded && isExpiredUnfundedEscrow(loaded, pubkey)) {
@@ -2138,6 +2158,8 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
           await new Promise<void>(resolve => setTimeout(resolve, 0));
         });
       }
+
+      if (!mountedRef.current || clientRef.current !== client) return;
 
       // ── Active relay discovery (self-healing My Trades) ────────────────
       // Don't let My Trades depend on a wipeable localStorage ID list:
@@ -2155,6 +2177,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
       // non-null clientRef, every later tap then returned silently until a full
       // page refresh recreated the hook. Tear down both the local and published
       // handles so the very next tap is a real retry.
+      clearSessionIntervals();
       if (publicListingsSettleTimerRef.current) {
         clearTimeout(publicListingsSettleTimerRef.current);
         publicListingsSettleTimerRef.current = null;
@@ -2178,11 +2201,12 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
     } finally {
       connectInFlightRef.current = false;
     }
-  }, [config, updateEscrow, updateRelayStatus, runDiscovery]);
+  }, [config, updateEscrow, updateRelayStatus, runDiscovery, clearSessionIntervals]);
 
   // ── Disconnect ──────────────────────────────────────────────────────────
 
   const disconnect = useCallback(() => {
+    clearSessionIntervals();
     if (publicListingsSettleTimerRef.current) {
       clearTimeout(publicListingsSettleTimerRef.current);
       publicListingsSettleTimerRef.current = null;
@@ -2235,7 +2259,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
         bootProbeState: "pending",
       },
     });
-  }, []);
+  }, [clearSessionIntervals]);
 
   // ── Cleanup on unmount ──────────────────────────────────────────────────
   //
@@ -2253,6 +2277,11 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
 	    mountedRef.current = true;
 	    return () => {
 	      mountedRef.current = false;
+	      clearSessionIntervals();
+	      if (publicListingsSettleTimerRef.current) {
+	        clearTimeout(publicListingsSettleTimerRef.current);
+	        publicListingsSettleTimerRef.current = null;
+	      }
 	      clientRef.current?.disconnect();
 	      clientRef.current = null;
 	      if ((import.meta as any).env?.DEV && (import.meta as any).hot) {
