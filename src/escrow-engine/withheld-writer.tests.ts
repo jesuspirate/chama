@@ -311,12 +311,16 @@ await check('today\'s LOCK when the other side runs 6.4.33, a dev build, or the 
 await check('before the gate the writer never withholds, whatever the other side runs', async () => {
   const { events, Socket } = relay();
   const d = seed(events, '6.4.34', gate - 60);
+  Date.now = () => (gate - 30) * 1000;
   const buyerClient = await clientFor(Socket, buyerKey);
   try {
     await buyerClient.loadEscrow(d, { fullHistory: true });
     await bridgeLock(buyerClient, d);
     assert.equal((JSON.parse(lockOf(events, d).content) as LockPayload).withheldShares, undefined);
-  } finally { buyerClient.disconnect(); }
+  } finally {
+    Date.now = () => NOW * 1000;
+    buyerClient.disconnect();
+  }
 });
 
 await check('the funder\'s saved notes are not cleared while its withheld LOCK is unreleased', () => {
@@ -529,6 +533,84 @@ await check('the device store never treats a failed read as empty', () => {
   assert(!store.save({ escrowId: 'z', notesHash: 'h', shares: [], savedAt: 1 }), 'no identity, no save');
   setLocalStorageUserScope('withheld-writer-test');
   assert(defaultWithheldShareStore().save({ escrowId: 'z', notesHash: 'h', shares: [{ shareIndex: 1, plaintext: 'a' }, { shareIndex: 2, plaintext: 'b' }], savedAt: 1 }));
+});
+
+await check('a release durably chosen before expiry still retries after EXPIRED instead of deadlocking', async () => {
+  const { events, Socket } = relay();
+  const d = seed(events, '6.4.34');
+  const buyerStore = memoryWithheldShareStore();
+  const buyerClient = await clientFor(Socket, buyerKey, buyerStore);
+  try {
+    await buyerClient.loadEscrow(d, { fullHistory: true });
+    await bridgeLock(buyerClient, d);
+    const locked = buyerClient.getState(d)!;
+    assert.equal(locked.status, S.LOCKED);
+    const lockEvent = lockOf(events, d);
+    buyerClient.disconnect();
+    // Simulate a device that durably committed "release" before its publish
+    // reached any relay, and only came back once the trade was EXPIRED.
+    assert(buyerStore.choose(d, locked.lock.notesHash!, 'release'), 'commit release choice locally');
+    assert.equal(stepsOf(events, d, 'release').length, 0, 'no release reached relays yet');
+    // A post-deadline LOCK_STEP(accept) flips LOCKED → EXPIRED while landing acceptEventId.
+    const pastExpiry = locked.expiresAt + 60;
+    events.push(finalizeEvent({
+      kind: K.LOCK_STEP,
+      created_at: pastExpiry,
+      tags: [['d', d], ['e', lockEvent.id, '', 'reply'], ['t', 'escrow:lock_step']],
+      content: JSON.stringify({ type: 'escrow:lock_step', step: 'accept', lockEventId: lockEvent.id }),
+    }, sellerKey));
+    Date.now = () => (pastExpiry + 5) * 1000;
+    const freshBuyer = await clientFor(Socket, buyerKey, buyerStore);
+    try {
+      const expired = await freshBuyer.loadEscrow(d, { fullHistory: true });
+      assert.equal(expired?.status, S.EXPIRED);
+      assert(expired?.lock.acceptEventId, 'accept landed on EXPIRED chain');
+      assert.equal(freshBuyer.canWithdrawWithheldLock(expired, buyer), false, 'already-committed release cannot withdraw');
+      // loadEscrow (via maybeAutoRelease) must finish the committed release even in EXPIRED.
+      await until(() => stepsOf(events, d, 'release').length === 1, 'committed release retries in EXPIRED');
+      const healed = await freshBuyer.loadEscrow(d, { fullHistory: true });
+      assert(healed?.lock.withheld?.releaseEventId, 'release event landed on EXPIRED chain');
+      assert.equal(decryptable(events, [seller, arbiter]).length, 2, 'released shares are now available for healing refund');
+    } finally { freshBuyer.disconnect(); }
+  } finally {
+    Date.now = () => NOW * 1000;
+    buyerClient.disconnect();
+  }
+});
+
+await check('an uncommitted withheld lock that reaches EXPIRED still refuses auto-release and allows withdraw', async () => {
+  const { events, Socket } = relay();
+  const d = seed(events, '6.4.34');
+  const buyerStore = memoryWithheldShareStore();
+  const buyerClient = await clientFor(Socket, buyerKey, buyerStore);
+  try {
+    await buyerClient.loadEscrow(d, { fullHistory: true });
+    await bridgeLock(buyerClient, d);
+    const locked = buyerClient.getState(d)!;
+    const lockEvent = lockOf(events, d);
+    buyerClient.disconnect();
+    // No prior local "release" commitment; a late accept flips LOCKED → EXPIRED.
+    const pastExpiry = locked.expiresAt + 60;
+    events.push(finalizeEvent({
+      kind: K.LOCK_STEP,
+      created_at: pastExpiry,
+      tags: [['d', d], ['e', lockEvent.id, '', 'reply'], ['t', 'escrow:lock_step']],
+      content: JSON.stringify({ type: 'escrow:lock_step', step: 'accept', lockEventId: lockEvent.id }),
+    }, sellerKey));
+    Date.now = () => (pastExpiry + 5) * 1000;
+    const freshBuyer = await clientFor(Socket, buyerKey, buyerStore);
+    try {
+      const expired = await freshBuyer.loadEscrow(d, { fullHistory: true });
+      assert.equal(expired?.status, S.EXPIRED);
+      assert(expired?.lock.acceptEventId);
+      await freshBuyer.maybeAutoRelease(d);
+      assert.equal(stepsOf(events, d, 'release').length, 0, 'uncommitted EXPIRED lock must not newly release shares');
+      assert.equal(freshBuyer.canWithdrawWithheldLock(expired, buyer), true, 'funder can still withdraw');
+    } finally { freshBuyer.disconnect(); }
+  } finally {
+    Date.now = () => NOW * 1000;
+    buyerClient.disconnect();
+  }
 });
 
 Date.now = realNow;

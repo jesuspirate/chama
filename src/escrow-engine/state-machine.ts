@@ -2398,6 +2398,32 @@ export function replayEventChain(
         }] };
         continue;
       }
+      // A listing that expired before this signed ecash LOCK is positive
+      // signed-time refusal, not absence from a partial relay read. Transition
+      // the unfunded trade to EXPIRED and keep the exact note reference in
+      // rejectedLocks so the funder can re-absorb spent notes safely.
+      if (state && event.kind === EscrowEventKind.LOCK
+          && (result.error.code === "EXPIRED_BEFORE_LOCK"
+            || (result.error.code === "INVALID_STATE"
+              && state.status === EscrowStatus.EXPIRED
+              && event.timestamp > state.expiresAt))
+          && !state.eventChain.some(e => e.kind === EscrowEventKind.LOCK)
+          && replayAuthorEntitled(state, event)
+          && !(event.payload as LockPayload).onchain
+          && !!event.prevEventId && availableIds.has(event.prevEventId)) {
+        state = {
+          ...(state as EscrowState),
+          status: EscrowStatus.EXPIRED,
+          rejectedLocks: [...(state.rejectedLocks ?? []), {
+            event: event as ParsedEscrowEvent<LockPayload>, code: "EXPIRED_BEFORE_LOCK",
+          }],
+          replayNotes: [...(state.replayNotes ?? []), {
+            eventId: event.raw.id, kind: event.kind, code: "EXPIRED_BEFORE_LOCK",
+            message: "This listing expired before the lock was signed; its notes did not enter escrow",
+          }],
+        };
+        continue;
+      }
       const note = (benign = false) => {
         if (state) state = { ...state, replayNotes: [...(state.replayNotes ?? []), {
           eventId: event.raw.id, kind: event.kind,
@@ -2510,6 +2536,27 @@ export function replayEventChain(
     if (event.kind !== EscrowEventKind.JOIN && event.prevEventId && !availableIds.has(event.prevEventId)
         && result.state.eventChain.some(e => e.raw.id === event.raw.id)) {
       return err("MISSING_PREDECESSOR", "A state event's predecessor is missing", event.raw.id);
+    }
+    if (state && state.status === EscrowStatus.CREATED
+        && result.state.status === EscrowStatus.EXPIRED
+        && event.kind === EscrowEventKind.LOCK
+        && event.timestamp > state.expiresAt
+        && !state.eventChain.some(e => e.kind === EscrowEventKind.LOCK)
+        && !result.state.eventChain.some(e => e.raw.id === event.raw.id)
+        && replayAuthorEntitled(state, event)
+        && !(event.payload as LockPayload).onchain
+        && !!event.prevEventId && availableIds.has(event.prevEventId)) {
+      state = {
+        ...result.state,
+        rejectedLocks: [...(result.state.rejectedLocks ?? []), {
+          event: event as ParsedEscrowEvent<LockPayload>, code: "EXPIRED_BEFORE_LOCK",
+        }],
+        replayNotes: [...(result.state.replayNotes ?? []), {
+          eventId: event.raw.id, kind: event.kind, code: "EXPIRED_BEFORE_LOCK",
+          message: "This listing expired before the lock was signed; its notes did not enter escrow",
+        }],
+      };
+      continue;
     }
     state = result.state;
   }

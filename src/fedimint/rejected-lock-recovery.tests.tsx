@@ -133,3 +133,153 @@ await assert.rejects(gateBridge.lockAndPublish(beforeSplit.id),/seat lapsed/);
 assert.equal(splits,0); assert.equal(verifiedBalance,174000);
 assert.equal(getPendingNativeLock(beforeSplit.id)?.oobNotes,undefined);
 console.log('PASS seat recheck before splitting; a spend that outlasts its seat is reabsorbed automatically');
+
+// H6: A signed ecash LOCK created past a listing's expiresAt is refused
+// pre-publish by EscrowClient.lockEscrow AND if already on a relay, replays as
+// EXPIRED with rejectedLocks[0].code === 'EXPIRED_BEFORE_LOCK' so spent notes
+// recover automatically instead of stranding in an auto-expired listing.
+{
+  const sellerSk = new Uint8Array(32).fill(91);
+  const buyerSk = new Uint8Array(32).fill(92);
+  const arbiterSk = new Uint8Array(32).fill(93);
+  const sellerPk = getPublicKey(sellerSk);
+  const buyerPk = getPublicKey(buyerSk);
+  const arbiterPk = getPublicKey(arbiterSk);
+  const escrowId = 'sm_expired_before_lock_test';
+  const createdAt = Math.floor(Date.now() / 1000) - 7200;
+  const expirySeconds = 600; // expired over an hour ago
+  const createRaw = finalizeEvent({
+    kind: K.CREATE,
+    created_at: createdAt,
+    tags: [['d', escrowId], ['t', 'escrow:create']],
+    content: JSON.stringify({
+      type: 'escrow:create',
+      description: 'Expired listing H6 test',
+      amountMsats: 170000,
+      category: 'p2p-trade',
+      mintUrl: 'test-fed',
+      platformFeeBps: 0,
+      platformFeePubkey: '',
+      arbiterFeeMsats: 0,
+      paymentMethods: ['cash-app'],
+      expirySeconds,
+      communityArbiters: [arbiterPk],
+      createdAt: createdAt * 1000,
+    }),
+  }, sellerSk);
+  const joinRaw = finalizeEvent({
+    kind: K.JOIN,
+    created_at: createdAt + 10,
+    tags: [['d', escrowId], ['e', createRaw.id, '', 'reply'], ['t', 'escrow:join']],
+    content: JSON.stringify({ type: 'escrow:join', role: 'buyer', joinedAt: createdAt + 10 }),
+  }, buyerSk);
+  const lateAt = createdAt + expirySeconds + 30;
+  const lateNotes = 'fixture-late-expired-notes';
+  const lateNotesHash = await hashNotes(lateNotes);
+  const lateLockRaw = finalizeEvent({
+    kind: K.LOCK,
+    created_at: lateAt,
+    tags: [['d', escrowId], ['e', joinRaw.id, '', 'reply'], ['t', 'escrow:lock']],
+    content: JSON.stringify({
+      type: 'escrow:lock',
+      lockedAt: lateAt,
+      buyerPubkey: buyerPk,
+      arbiterPubkey: arbiterPk,
+      notesHash: lateNotesHash,
+      shares: [0, 1, 2].map(shareIndex => ({
+        shareIndex,
+        encryptedFor: { [buyerPk]: 's', [sellerPk]: 's', [arbiterPk]: 's' },
+      })),
+      sellerReceivesMsats: 170000,
+      arbiterFeeMsats: 0,
+    }),
+  }, sellerSk);
+  const parsedEvents = [createRaw, joinRaw, lateLockRaw].map(raw => {
+    const p = parseEscrowEvent(raw, raw.content);
+    assert(p.ok);
+    return p.event;
+  });
+  const lateReplay = replayEventChain(sortEventChain(parsedEvents));
+  assert(lateReplay.ok, 'replay succeeds with late ecash LOCK quarantined');
+  assert.equal(lateReplay.state.status, 'EXPIRED');
+  assert.equal(lateReplay.state.lock.notesHash, null, 'late LOCK never enters committed custody');
+  assert.equal(lateReplay.state.rejectedLocks?.[0]?.code, 'EXPIRED_BEFORE_LOCK');
+  assert.equal(lateReplay.state.rejectedLocks?.[0]?.event.raw.id, lateLockRaw.id);
+
+  // Recovery helper + pending-native-locks re-absorb the exact notes with measured credit.
+  const lateInput = { escrowId, amountMsats: 170000, federationId: 'test-fed' };
+  stashNativeLockIntent(lateInput);
+  upgradeNativeLockToSpent({ ...lateInput, oobNotes: lateNotes });
+  markNativeLockPublishAttempted(escrowId);
+  const recoveryInfo = rejectedLockRecovery(lateReplay.state, getPendingNativeLock(escrowId), sellerPk);
+  assert.equal(recoveryInfo?.eventId, lateLockRaw.id, 'rejectedLockRecovery recognizes EXPIRED_BEFORE_LOCK');
+  verifiedBalance = 4000;
+  const lateBridge = new EscrowFedimintBridge(
+    { loadEscrow: async () => lateReplay.state, getConnectedRelayCount: () => 1 } as any,
+    wallet as any,
+    {} as any,
+  );
+  assert.equal(
+    await recoverPendingNativeLock(getPendingNativeLock(escrowId)!, lateBridge.nativeLockRecoveryDeps()),
+    'reabsorbed',
+  );
+  assert.equal(verifiedBalance, 174000);
+  assert.equal(getPendingNativeLock(escrowId), null);
+
+  // Pre-publish check in EscrowClient.lockEscrow refuses to publish a LOCK past expiresAt.
+  const { EscrowClient } = await import('../escrow-engine/escrow-client.js');
+  const published: any[] = [];
+  class MockSocket {
+    onopen?: (e: Event) => void;
+    onmessage?: (e: MessageEvent) => void;
+    constructor(_url: string) { queueMicrotask(() => this.onopen?.({} as Event)); }
+    send(msg: string) {
+      const parsed = JSON.parse(msg);
+      if (parsed[0] === 'EVENT') {
+        published.push(parsed[1]);
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(['OK', parsed[1].id, true, '']) } as MessageEvent));
+      } else if (parsed[0] === 'REQ') {
+        queueMicrotask(() => {
+          for (const raw of [createRaw, joinRaw]) {
+            this.onmessage?.({ data: JSON.stringify(['EVENT', parsed[1], raw]) } as MessageEvent);
+          }
+          this.onmessage?.({ data: JSON.stringify(['EOSE', parsed[1]]) } as MessageEvent);
+        });
+      }
+    }
+    close() {}
+  }
+  const client = new EscrowClient(
+    {
+      getPublicKey: async () => sellerPk,
+      signEvent: async (ev) => finalizeEvent(ev, sellerSk),
+      nip44Encrypt: async (v) => v,
+      nip44Decrypt: async (v) => v,
+    },
+    { relays: ['wss://expired-test.invalid'], wsImpl: MockSocket as unknown as typeof WebSocket },
+  );
+  try {
+    client.connect();
+    await new Promise(r => setTimeout(r, 15));
+    await client.loadEscrow(escrowId, { fullHistory: true });
+    await assert.rejects(
+      client.lockEscrow(escrowId, {
+        notesHash: lateNotesHash,
+        shares: [0, 1, 2].map(shareIndex => ({
+          shareIndex,
+          encryptedFor: { [buyerPk]: 's', [sellerPk]: 's', [arbiterPk]: 's' },
+        })),
+        buyerPubkey: buyerPk,
+        arbiterPubkey: arbiterPk,
+        sellerReceivesMsats: 170000,
+        arbiterFeeMsats: 0,
+      }),
+      /no longer lockable \(status: EXPIRED\)/,
+      'lockEscrow must reject an expired listing before relay publish',
+    );
+    assert.equal(published.length, 0, 'zero LOCK events published to relays for expired listing');
+  } finally {
+    client.disconnect();
+  }
+  console.log('PASS EXPIRED_BEFORE_LOCK: pre-publish refusal + quarantined replay + verified recovery');
+}
