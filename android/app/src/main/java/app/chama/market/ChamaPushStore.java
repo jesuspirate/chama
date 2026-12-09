@@ -116,6 +116,11 @@ final class ChamaPushStore {
         prefs(c).edit().putString("tags", tags).apply();
         // Retry the complete desired registration on each foreground update.
         send(c, add ? "register" : "unregister", endpoint, add ? tags : incoming.toString());
+        // Removing the last watch tag causes the watcher to prune the endpoint;
+        // if alerts remain enabled, re-register the empty endpoint so /test works.
+        if (!add && merged.isEmpty() && enabled(c)) {
+            send(c, "register", endpoint, "[]");
+        }
     }
 
     static synchronized void disable(Context c) {
@@ -169,11 +174,19 @@ final class ChamaPushStore {
                 conn.setRequestProperty("Content-Type", "application/json");
                 try (var out = conn.getOutputStream()) { out.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
                 int code = conn.getResponseCode();
-                SharedPreferences.Editor registration = prefs(c).edit().putInt("registerHttpStatus", code).putBoolean("registered", code >= 200 && code < 300 && action.equals("register"));
-                if (code >= 200 && code < 300 && action.equals("register")) registration.putString("registeredTags", tags);
-                registration.apply();
+                if (action.equals("register")) {
+                    SharedPreferences.Editor registration = prefs(c).edit()
+                        .putInt("registerHttpStatus", code)
+                        .putBoolean("registered", code >= 200 && code < 300);
+                    if (code >= 200 && code < 300) registration.putString("registeredTags", tags);
+                    registration.apply();
+                } else if (!enabled(c)) {
+                    prefs(c).edit().putInt("registerHttpStatus", code).putBoolean("registered", false).apply();
+                }
             } catch (Exception ignored) {
-                prefs(c).edit().putInt("registerHttpStatus", 0).putBoolean("registered", false).apply();
+                if (action.equals("register") || !enabled(c)) {
+                    prefs(c).edit().putInt("registerHttpStatus", 0).putBoolean("registered", false).apply();
+                }
             } finally { if (conn != null) conn.disconnect(); }
         });
     }

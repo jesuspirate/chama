@@ -187,6 +187,26 @@ fn js_string(value: &str) -> String {
     format!("{value:?}")
 }
 
+fn bridge_allowed_origins() -> &'static [&'static str] {
+    #[cfg(debug_assertions)]
+    {
+        &[
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:3000",
+        ]
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        &[
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ]
+    }
+}
+
 fn bridge_init_script(runtime: &BridgeRuntime) -> String {
     let bridge_url = js_string(&runtime.bridge_url);
     let instance_id = runtime
@@ -195,14 +215,23 @@ fn bridge_init_script(runtime: &BridgeRuntime) -> String {
         .map(js_string)
         .unwrap_or_else(|| "null".to_owned());
     let auth_token = js_string(&runtime.auth_token);
+    let allowed_origins = bridge_allowed_origins()
+        .iter()
+        .map(|origin| js_string(origin))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     format!(
         r#"
-;window.__CHAMA_NATIVE_FEDIMINT__ = Object.freeze({{
-  bridgeUrl: {bridge_url},
-  instanceId: {instance_id},
-  authToken: {auth_token}
-}});
+;(function() {{
+  var allowed = [{allowed_origins}];
+  if (allowed.indexOf(window.location.origin) === -1) return;
+  window.__CHAMA_NATIVE_FEDIMINT__ = Object.freeze({{
+    bridgeUrl: {bridge_url},
+    instanceId: {instance_id},
+    authToken: {auth_token}
+  }});
+}})();
 "#,
     )
 }
@@ -216,6 +245,7 @@ fn start_bridge_sidecar(
 
     let data_dir_arg = data_dir.to_string_lossy().to_string();
     let bind_arg = runtime.bind.to_string();
+    let allowed_origins_arg = bridge_allowed_origins().join(",");
     eprintln!(
         "[chama-tauri] starting Fedimint bridge at {} using {}",
         runtime.bridge_url,
@@ -234,6 +264,7 @@ fn start_bridge_sidecar(
         ])
         // Environment, not argv: argv is visible to every local process.
         .env("CHAMA_BRIDGE_AUTH_TOKEN", runtime.auth_token.as_str())
+        .env("CHAMA_BRIDGE_ALLOWED_ORIGINS", allowed_origins_arg.as_str())
         .spawn()?;
 
     app.manage(BridgeSidecar(Mutex::new(Some(child))));
