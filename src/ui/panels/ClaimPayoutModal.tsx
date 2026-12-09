@@ -231,6 +231,15 @@ export function ClaimPayoutModal({
 }: ClaimPayoutModalProps) {
   const [savedDestinations, setSavedDestinations] = useState(initialDestinations);
   const [savedNwcConnections, setSavedNwcConnections] = useState(initialConnections);
+  const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
+  useEffect(() => () => {
+    unmountedRef.current = true;
+    if (autoCloseTimerRef.current) {
+      clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = null;
+    }
+  }, []);
   useEffect(() => setSavedDestinations(initialDestinations), [initialDestinations]);
   useEffect(() => setSavedNwcConnections(initialConnections), [initialConnections]);
   useEffect(() => {
@@ -353,7 +362,13 @@ export function ClaimPayoutModal({
         try { addOrTouchSavedNwcConnection(args.nwcConnectionString); } catch {}
       }
       // Auto-close on success after a brief celebratory beat.
-      setTimeout(() => onClose(terminal), 1500);
+      if (!unmountedRef.current) {
+        if (autoCloseTimerRef.current) clearTimeout(autoCloseTimerRef.current);
+        autoCloseTimerRef.current = setTimeout(() => {
+          autoCloseTimerRef.current = null;
+          if (!unmountedRef.current) onClose(terminal);
+        }, 1500);
+      }
     }
   };
 

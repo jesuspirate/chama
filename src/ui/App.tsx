@@ -1179,7 +1179,7 @@ export default function App() {
     setDetailBackView(view === "circle" ? detailBackView : view);
     setView("circle-create");
   };
-  const [pendingFundAndLock, setPendingFundAndLock] = useState<{
+  const [pendingFundAndLock, setPendingFundAndLockRaw] = useState<{
     escrowId: string;
     amountMsats: number;
     /** E1.1: funder's 0.25% arbiter insurance, folded into the invoice. */
@@ -1197,10 +1197,16 @@ export default function App() {
     tradeCategory?: string | null;
     resolve: () => void;
   } | null>(null);
+  const setPendingFundAndLock = useCallback((next: typeof pendingFundAndLock) => {
+    setPendingFundAndLockRaw((prev) => {
+      if (prev && prev !== next) prev.resolve();
+      return next;
+    });
+  }, []);
   // v0.3.0 Phase 3: ClaimPayoutModal mount state. Same shape as
   // pendingFundAndLock — TradeDetail's setClaiming(true) flag survives
   // the modal lifetime via the resolve-on-close promise.
-  const [pendingClaim, setPendingClaim] = useState<{
+  const [pendingClaim, setPendingClaimRaw] = useState<{
     escrowId: string;
     payoutMsats: number;
     /** E1.1: winner's 0.25% arbiter insurance, held back from the payout
@@ -1210,6 +1216,18 @@ export default function App() {
     fiatCurrency?: string | null;
     resolve: () => void;
   } | null>(null);
+  const setPendingClaim = useCallback((next: typeof pendingClaim) => {
+    setPendingClaimRaw((prev) => {
+      if (prev && prev !== next) prev.resolve();
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    if (!connected) {
+      setPendingFundAndLock(null);
+      setPendingClaim(null);
+    }
+  }, [connected, setPendingFundAndLock, setPendingClaim]);
   // Bond Phase 2A: the cabinet-only "Post your bond" ceremony modal.
   const [showBondCeremony, setShowBondCeremony] = useState(false);
   const [bondsRevision, setBondsRevision] = useState(0);

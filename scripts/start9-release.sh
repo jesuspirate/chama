@@ -82,7 +82,7 @@ if [ "$DRY" = "1" ]; then echo "↷ --dry-run: nothing executed."; exit 0; fi
 
 # ── Remote pre-flight (needs the network and gh; skipped in dry-run) ──────
 command -v gh >/dev/null 2>&1 || { echo "❌ gh CLI is required (brew install gh)"; exit 1; }
-if ! git ls-remote --tags "https://github.com/jesuspirate/chama" "$TAG" | grep -q "$TAG"; then
+if ! git ls-remote --exit-code --tags "https://github.com/jesuspirate/chama" "refs/tags/$TAG" >/dev/null 2>&1; then
   echo "❌ Tag $TAG is not on github.com/jesuspirate/chama yet — release the app first."
   exit 1
 fi
@@ -142,6 +142,7 @@ if [ -n "$EXISTING" ]; then
   exit 0
 fi
 BODY_FILE="$(mktemp)"
+trap 'rm -f "$BODY_FILE"' EXIT
 {
   echo "Pins the \`chama/\` submodule to the signed [\`$TAG\`](https://github.com/jesuspirate/chama/releases/tag/$TAG) application release and updates \`startos/versions/current.ts\` to \`$VER:0\` with release notes in all five locales."
   echo
@@ -151,5 +152,4 @@ BODY_FILE="$(mktemp)"
 } > "$BODY_FILE"
 PR_URL="$(gh pr create --repo "$UPSTREAM" --base "$BASE_BRANCH" --head "$FORK_OWNER:$BRANCH" \
   --title "Update Chama to $VER" --body-file "$BODY_FILE")"
-rm -f "$BODY_FILE"
 echo "✅ Start9 PR: $PR_URL"

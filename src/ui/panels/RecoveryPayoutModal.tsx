@@ -14,7 +14,7 @@ import { CardBack } from "../components/CardBack.js";
 //
 // Phase orchestration lives in src/payments/balance-recovery.ts.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { T } from "../theme.js";
 import { useT } from "../../i18n/index.js";
 import { DestinationPicker } from "../components/DestinationPicker.js";
@@ -92,6 +92,24 @@ export function RecoveryPayoutModal({
   onClose,
 }: RecoveryPayoutModalProps) {
   const { t } = useT();
+  const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closedRef = useRef(false);
+  const closeOnce = (terminal?: RecoveryPayoutTerminal) => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    if (autoCloseTimerRef.current) {
+      clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = null;
+    }
+    onClose(terminal);
+  };
+  useEffect(() => () => {
+    closedRef.current = true;
+    if (autoCloseTimerRef.current) {
+      clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = null;
+    }
+  }, []);
   const maxPayoutSats = maxLightningPayoutSats(balanceMsats);
   const [manualPayoutSats, setManualPayoutSats] = useState<number | null>(null);
   const payoutSats = manualPayoutSats === null
@@ -170,10 +188,16 @@ export function RecoveryPayoutModal({
                   .catch(() => {});
               }
             }
-            setTimeout(() => onClose(terminal), terminal.kind === "done" ? 1500 : 2500);
+            if (!closedRef.current) {
+              if (autoCloseTimerRef.current) clearTimeout(autoCloseTimerRef.current);
+              autoCloseTimerRef.current = setTimeout(
+                () => closeOnce(terminal),
+                terminal.kind === "done" ? 1500 : 2500,
+              );
+            }
           }
         }}
-        onCancel={() => onClose(undefined)}
+        onCancel={() => closeOnce(undefined)}
       />
     );
   }
@@ -182,7 +206,7 @@ export function RecoveryPayoutModal({
   return (
     <div
       onClick={() => {
-        if (stage.kind === "terminal") onClose(stage.terminal);
+        if (stage.kind === "terminal") closeOnce(stage.terminal);
       }}
       style={{
         position: "fixed", inset: 0, background: "#000c", zIndex: 9998,

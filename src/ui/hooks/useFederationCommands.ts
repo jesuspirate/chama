@@ -261,22 +261,36 @@ export function useFederationCommands(deps: FederationCommandsDeps): FederationC
       setToast({ message: "Invite must start with fed1...", type: "error" });
       return;
     }
+    if (activeCommitmentCount > 0) {
+      const n = activeCommitmentCount;
+      setToast({
+        message: n === 1
+          ? "⚡ A live trade needs you on this Chama. Finish or resolve it, then switch."
+          : `⚡ ${n} live trades need you on this Chama. Finish or resolve them, then switch.`,
+        type: "error",
+      });
+      return;
+    }
+    const previousInvite = getActiveInvite();
     try {
-      actions.setCustomInvite(trimmed);
       setToast({ message: "Joining custom Chama...", type: "info" });
       if (fedimint.federationId) {
-        await actions.switchFederation(trimmed);
+        await actions.switchFederation(trimmed, { persistCustom: false });
       } else {
-        await actions.initFedimint(trimmed);
+        await actions.initFedimint(trimmed, { persistCustom: false });
       }
+      // Persist only after the switch/init succeeds so a failed or refused
+      // invite never corrupts localStorage for the next reconnect.
+      actions.setCustomInvite(trimmed);
       setToast({ message: "Joined custom Chama!", type: "success" });
     } catch (e: any) {
-      if (e?.code === "RECONCILE_REFUSED_NONZERO_BALANCE") {
+      if (e?.code === "RECONCILE_REFUSED_NONZERO_BALANCE"
+        || e?.code === "SWITCH_REFUSED_NONZERO_BALANCE") {
         setPendingDestroyConfirm({
           invite: trimmed,
           label: `custom Chama (${trimmed.slice(4, 12)}…)`,
           balanceMsats: e.balanceMsats || 0,
-          activeInvite: e.previousActiveInvite || "",
+          activeInvite: e.previousActiveInvite || previousInvite || "",
         });
       } else {
         setToast({ message: e?.message || "Join failed", type: "error" });

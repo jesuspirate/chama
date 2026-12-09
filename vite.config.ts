@@ -4,7 +4,7 @@ import wasm from "vite-plugin-wasm";
 import topLevelAwait from "vite-plugin-top-level-await";
 
 import pkg from "./package.json" with { type: "json" };
-import { checkBuiltPage, contentPolicyMetaTag } from "./src/security/content-policy";
+import { checkBuiltPage, contentPolicyMetaTag } from "./src/security/content-policy.ts";
 
 // M8: every built page carries the Content-Security-Policy as its first
 // <head> element. Dev builds don't: the hot-reload preamble is inline.

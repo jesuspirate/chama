@@ -89,28 +89,41 @@ trap restore_version EXIT
 npm version "$RC_VERSION" --no-git-tag-version >/dev/null
 echo "🔖 Transient version $RC_VERSION (restored on exit; never committed)"
 
+ASSETS="${TMPDIR:-/tmp}/chama-v$RC_VERSION-release-assets"
 if [ "$SKIP_GATES" = "1" ]; then
-  CHAMA_RELEASE=1 ./scripts/android-release.sh --skip-web-gate
+  CHAMA_RELEASE=1 ./scripts/android-release.sh --skip-web-gate --release-dir "$ASSETS"
 else
-  CHAMA_RELEASE=1 ./scripts/android-release.sh
+  CHAMA_RELEASE=1 ./scripts/android-release.sh --release-dir "$ASSETS"
 fi
 
-ASSETS="/private/tmp/chama-v$RC_VERSION-release-assets"
 [ -f "$ASSETS/app-release.apk" ] || { echo "❌ Expected $ASSETS/app-release.apk"; exit 1; }
+[ -f "$ASSETS/app-release.apk.sha256" ] || { echo "❌ Expected $ASSETS/app-release.apk.sha256"; exit 1; }
 LOCAL_SHA="$(cut -c1-64 "$ASSETS/app-release.apk.sha256")"
 
+UPLOAD_FILES=(app-release.apk app-release.apk.sha256)
+if [ -f "$ASSETS/app-release.apk.sha256.asc" ]; then
+  UPLOAD_FILES+=(app-release.apk.sha256.asc)
+fi
+
 ssh -i "$CHAMA_DEPLOY_KEY" "$CHAMA_DEPLOY_HOST" "mkdir -p ~/$REMOTE_DIR && rm -f ~/$REMOTE_DIR/*"
-for f in app-release.apk app-release.apk.sha256 app-release.apk.sha256.asc; do
+for f in "${UPLOAD_FILES[@]}"; do
   scp -q -i "$CHAMA_DEPLOY_KEY" "$ASSETS/$f" "$CHAMA_DEPLOY_HOST:~/$REMOTE_DIR/${BASENAME}${f#app-release.apk}"
 done
 
-REMOTE_SHA="$(curl -fsSL "$URL" | shasum -a 256 | cut -c1-64)"
+if command -v shasum >/dev/null 2>&1; then
+  REMOTE_SHA="$(curl -fsSL "$URL" | shasum -a 256 | cut -c1-64)"
+elif command -v sha256sum >/dev/null 2>&1; then
+  REMOTE_SHA="$(curl -fsSL "$URL" | sha256sum | cut -c1-64)"
+else
+  echo "❌ shasum or sha256sum is required to verify the uploaded APK."
+  exit 1
+fi
 if [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then
   echo "❌ Served APK sha256 ($REMOTE_SHA) differs from the built one ($LOCAL_SHA)."
   exit 1
 fi
 echo "✅ PRERELEASE $RC_VERSION is at $URL"
-echo "   sha256 $LOCAL_SHA (+ .sha256 and .sha256.asc beside it)"
+echo "   sha256 $LOCAL_SHA (+ .sha256${UPLOAD_FILES[2]:+ and .sha256.asc} beside it)"
 echo "   Same signing key as Zapstore: installs over the production app; forward-only (no rollback)."
 
 # The sandbox follows the rc, still under the transient version, so its version
