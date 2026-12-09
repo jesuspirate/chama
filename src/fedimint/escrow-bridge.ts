@@ -119,6 +119,10 @@ interface LockOptions {
   /** Buyer identity snapshotted before an external funding payment begins.
    *  May outlive that buyer's JOIN grace, but never a replacement buyer. */
   buyerPubkey?: string;
+  /** Recovery lane that owns the caller's bearer notes. "fedi" notes live
+   *  exclusively in chama_pending_fundings_v1 and must never enter the SDK's
+   *  chama_pending_native_locks_v1 stash (which redeems into Chama's wallet). */
+  recoveryLane?: "sdk" | "fedi";
   /** v2.3: committed substitution grace ceiling (seconds). The hook resolves
    *  this from the consensus-safe power-user override; absent ⇒ the legacy 4h
    *  default. Rides into the signed LOCK so backup eligibility replays
@@ -573,6 +577,12 @@ export class EscrowFedimintBridge {
           amountMsats,
           reason: "lock-reabsorbed",
         }),
+      onSettled: (escrowId, outcome) =>
+        this.escrow.resolveDurableMoneyPublish(
+          escrowId,
+          "lock",
+          outcome === "cleared-committed",
+        ),
     };
   }
 
@@ -783,7 +793,7 @@ export class EscrowFedimintBridge {
         let recovered = false;
         try {
           const outcome = await this.settlePendingNativeLockInner(escrowId, { ignoreAttemptCap: true });
-          recovered = outcome !== "none";
+          recovered = outcome === "reabsorbed" || outcome === "cleared-dead-notes";
         } catch (recoverErr) {
           console.warn(
             "[chama] lock: cross-federation refusal could not re-absorb inline; " +
@@ -896,7 +906,7 @@ export class EscrowFedimintBridge {
   private async lockAndPublishWithEcashInner(escrowId: string, oobNotes: string, opts: LockOptions = {}): Promise<EscrowState> {
     let context = await this.prepareLockContext(escrowId, opts);
     const amountMsats = amountMsatsForLock(context.state, opts.selectedItems);
-    const guardOn = this.nativeLockGuardOn();
+    const guardOn = this.nativeLockGuardOn() && opts.recoveryLane !== "fedi";
     const lockOpts = {
       savedHandleId: opts.savedHandleId, paymentDetailsInChat: opts.paymentDetailsInChat,
       selectedItems: opts.selectedItems,

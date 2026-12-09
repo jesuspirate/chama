@@ -5,6 +5,7 @@ import { finalizeEvent, getPublicKey, verifyEvent } from 'nostr-tools/pure';
 import { EscrowClient } from './escrow-client.js';
 import { EscrowEventKind, type NostrEvent } from './types.js';
 import { enqueueDurableMoneyPublish, defaultDurableMoneyPublishStore, readDurableMoneyPublishes } from './durable-money-publish.js';
+import { setLocalStorageUserScope } from '../storage/user-scope.js';
 const storage = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string,v: string) => storage.set(k,v), removeItem: (k: string) => storage.delete(k),
@@ -24,6 +25,7 @@ class Socket {
   close() {}
 }
 const secret = new Uint8Array(32).fill(14);
+setLocalStorageUserScope(getPublicKey(secret));
 const client = new EscrowClient({ getPublicKey: async () => getPublicKey(secret),
   signEvent: async event => finalizeEvent(event, secret), nip44Encrypt: async value => value, nip44Decrypt: async value => value,
 }, { relays: ['wss://one.invalid','wss://two.invalid'], wsImpl: Socket as unknown as typeof WebSocket });

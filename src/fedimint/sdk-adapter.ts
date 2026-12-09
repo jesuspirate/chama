@@ -3488,7 +3488,9 @@ export async function createRealWallet(
         const root = await navigator.storage.getDirectory();
         const oldName = getStoredFilename(opts.storageScope);
         try { await (root as any).removeEntry(oldName, { recursive: true }); } catch {}
-        try { await (root as any).removeEntry("fedimint.db", { recursive: true }); } catch {}
+        if (!opts.storageScope || oldName === FEDIMINT_OPFS_FILE) {
+          try { await (root as any).removeEntry(FEDIMINT_OPFS_FILE, { recursive: true }); } catch {}
+        }
       } catch {}
     }
 

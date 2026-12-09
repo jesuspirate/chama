@@ -67,6 +67,7 @@
 
 import {
   getStrictScopedStorageItem,
+  readStrictScopedStorageItem,
   removeStrictScopedStorageItem,
   setStrictScopedStorageItem,
 } from "../storage/user-scope.js";
@@ -172,31 +173,37 @@ function compactLockOpts(opts: PendingNativeLockOpts | undefined): PendingNative
   };
 }
 
+function loadStashStrict(read: (key: string) => string | null = readStrictScopedStorageItem): Stash {
+  const raw = read(PENDING_NATIVE_LOCKS_KEY);
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Pending-native-lock stash is unreadable");
+  }
+  const stash = parsed as Stash;
+  let migrated = false;
+  for (const entry of Object.values(stash)) {
+    const before = entry.lockOpts?.selectedItems;
+    if (!before) continue;
+    const hadLegacyMedia = before.some(item =>
+      Object.prototype.hasOwnProperty.call(item as object, "imageDataUrl")
+    );
+    if (hadLegacyMedia) {
+      entry.lockOpts = compactLockOpts(entry.lockOpts);
+      migrated = true;
+    }
+  }
+  // Repair older pending retries immediately so a reload cannot restore
+  // the oversized selection snapshot again.
+  if (migrated) {
+    setStrictScopedStorageItem(PENDING_NATIVE_LOCKS_KEY, JSON.stringify(stash));
+  }
+  return stash;
+}
+
 function loadStash(): Stash {
   try {
-    const raw = getStrictScopedStorageItem(PENDING_NATIVE_LOCKS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    const stash = parsed as Stash;
-    let migrated = false;
-    for (const entry of Object.values(stash)) {
-      const before = entry.lockOpts?.selectedItems;
-      if (!before) continue;
-      const hadLegacyMedia = before.some(item =>
-        Object.prototype.hasOwnProperty.call(item as object, "imageDataUrl")
-      );
-      if (hadLegacyMedia) {
-        entry.lockOpts = compactLockOpts(entry.lockOpts);
-        migrated = true;
-      }
-    }
-    // Repair older pending retries immediately so a reload cannot restore
-    // the oversized selection snapshot again.
-    if (migrated) {
-      setStrictScopedStorageItem(PENDING_NATIVE_LOCKS_KEY, JSON.stringify(stash));
-    }
-    return stash;
+    return loadStashStrict(getStrictScopedStorageItem);
   } catch (e) {
     console.warn("[chama] pending-native-locks: loadStash failed:", e);
     return {};
@@ -223,6 +230,9 @@ function saveStash(stash: Stash): void {
  * disturbs the real stash. (payout-journal V8 pattern.)
  */
 export function assertNativeLockStashWritable(): void {
+  // Refuse if an existing stash cannot be read/parsed — writing over it would
+  // destroy surviving bearer notes.
+  loadStashStrict();
   const probeKey = `${PENDING_NATIVE_LOCKS_KEY}_probe`;
   setStrictScopedStorageItem(probeKey, "1");
   try {
@@ -246,7 +256,7 @@ export function stashNativeLockIntent(input: {
   spendTimeoutSecs?: number;
   lockOpts?: PendingNativeLockOpts;
 }): void {
-  const stash = loadStash();
+  const stash = loadStashStrict();
   const existing = stash[input.escrowId];
   if (existing && existing.stage !== "intent") {
     // Bearer notes live here — never downgrade/clobber. The bridge's
@@ -296,7 +306,7 @@ export function upgradeNativeLockToSpent(input: {
   spendTimeoutSecs?: number;
   lockOpts?: PendingNativeLockOpts;
 }): void {
-  const stash = loadStash();
+  const stash = loadStashStrict();
   const existing = stash[input.escrowId];
   if (existing?.oobNotes && existing.oobNotes !== input.oobNotes) {
     throw new Error(
@@ -326,7 +336,7 @@ export function upgradeNativeLockToSpent(input: {
 /** About to publish the LOCK. From here on, recovery must positively rule
  *  out a committed LOCK-with-our-notesHash before re-absorbing. */
 export function markNativeLockPublishAttempted(escrowId: string): void {
-  const stash = loadStash();
+  const stash = loadStashStrict();
   const entry = stash[escrowId];
   if (!entry || !entry.oobNotes) return;
   entry.stage = "publish-attempted";
@@ -337,11 +347,15 @@ export function markNativeLockPublishAttempted(escrowId: string): void {
  *  LOCK committed with our notesHash, re-absorb confirmed, notes positively
  *  dead, or a stale intent aging out. */
 export function clearPendingNativeLock(escrowId: string): void {
-  const stash = loadStash();
-  if (stash[escrowId]) {
-    delete stash[escrowId];
-    saveStash(stash);
-    console.info(`[fund-trace] native-lock-clear escrowId=${escrowId}`);
+  try {
+    const stash = loadStashStrict();
+    if (stash[escrowId]) {
+      delete stash[escrowId];
+      saveStash(stash);
+      console.info(`[fund-trace] native-lock-clear escrowId=${escrowId}`);
+    }
+  } catch (e) {
+    console.error("[chama] pending-native-locks: clear failed (stash kept):", e);
   }
 }
 
@@ -350,11 +364,15 @@ export function clearPendingNativeLock(escrowId: string): void {
  *  never arrived, so there is no balance story to attribute. Entries that
  *  carry notes are untouchable by this path. */
 export function clearPendingNativeLockIfIntent(escrowId: string): void {
-  const stash = loadStash();
-  const entry = stash[escrowId];
-  if (entry && entry.stage === "intent") {
-    delete stash[escrowId];
-    saveStash(stash);
+  try {
+    const stash = loadStashStrict();
+    const entry = stash[escrowId];
+    if (entry && entry.stage === "intent") {
+      delete stash[escrowId];
+      saveStash(stash);
+    }
+  } catch (e) {
+    console.error("[chama] pending-native-locks: clearIfIntent failed (stash kept):", e);
   }
 }
 
@@ -413,18 +431,22 @@ export function withNativeLockFlow<T>(
  *  cross-tab successor entry (fresh notes for a new attempt) must never be
  *  deleted on the strength of a stale snapshot. */
 function clearPendingNativeLockMatching(escrowId: string, oobNotes: string): void {
-  const stash = loadStash();
-  const live = stash[escrowId];
-  if (!live) return;
-  if (live.oobNotes !== oobNotes) {
-    console.warn(
-      `[chama] pending-native-locks: skip clear for ${escrowId} — live entry holds different notes (successor attempt)`,
-    );
-    return;
+  try {
+    const stash = loadStashStrict();
+    const live = stash[escrowId];
+    if (!live) return;
+    if (live.oobNotes !== oobNotes) {
+      console.warn(
+        `[chama] pending-native-locks: skip clear for ${escrowId} — live entry holds different notes (successor attempt)`,
+      );
+      return;
+    }
+    delete stash[escrowId];
+    saveStash(stash);
+    console.info(`[fund-trace] native-lock-clear escrowId=${escrowId}`);
+  } catch (e) {
+    console.error("[chama] pending-native-locks: clearMatching failed (stash kept):", e);
   }
-  delete stash[escrowId];
-  saveStash(stash);
-  console.info(`[fund-trace] native-lock-clear escrowId=${escrowId}`);
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -453,6 +475,10 @@ export interface NativeLockRecoveryDeps {
    *  in tests. Recorded on BOTH the lockable and terminal paths — it's the
    *  fallback story if a downgraded-intent trade later expires. */
   recordReabsorbedResidue?(input: { escrowId: string; amountMsats: number }): void;
+  /** Called once recovery reaches a settled terminal outcome so callers
+   *  (including boot drain) can retire the companion durable money-publish
+   *  outbox entry for this escrow. */
+  onSettled?(escrowId: string, outcome: "cleared-committed" | "reabsorbed" | "cleared-dead-notes"): void;
   now?(): number;
 }
 
@@ -529,12 +555,16 @@ export async function recoverPendingNativeLock(
   //    `spent` since this snapshot was taken. ──
   if (entry.stage === "intent" || !entry.oobNotes) {
     if (now - entry.createdAt > NATIVE_LOCK_INTENT_TTL_MS) {
-      const stash = loadStash();
-      const live = stash[entry.escrowId];
-      if (live && live.stage === "intent" && live.createdAt === entry.createdAt) {
-        delete stash[entry.escrowId];
-        saveStash(stash);
-        return "cleared-stale-intent";
+      try {
+        const stash = loadStashStrict();
+        const live = stash[entry.escrowId];
+        if (live && live.stage === "intent" && live.createdAt === entry.createdAt) {
+          delete stash[entry.escrowId];
+          saveStash(stash);
+          return "cleared-stale-intent";
+        }
+      } catch (e) {
+        console.warn("[chama] pending-native-locks: stale-intent clear skipped (stash unreadable):", e);
       }
       return "kept";
     }
@@ -655,11 +685,16 @@ async function reabsorb(
 ): Promise<NativeLockRecoveryOutcome> {
   // Bump attempts BEFORE the try so attempts that crash mid-redeem count.
   // Identity-guarded: never mutate a successor entry (different notes).
-  const stash = loadStash();
-  const live = stash[entry.escrowId];
-  if (live && live.oobNotes === entry.oobNotes) {
-    live.attempts += 1;
-    saveStash(stash);
+  try {
+    const stash = loadStashStrict();
+    const live = stash[entry.escrowId];
+    if (live && live.oobNotes === entry.oobNotes) {
+      live.attempts += 1;
+      saveStash(stash);
+    }
+  } catch (e) {
+    console.warn("[chama] pending-native-locks: attempt counter not recorded (stash unreadable):", e);
+    return "kept";
   }
   try {
     if (requireConfirmedCredit) {
@@ -738,20 +773,24 @@ function tradeStillLockable(state: EscrowState, nowMs: number): boolean {
  *  resume card isn't treated as aged-out. Identity-guarded: never clobber a
  *  successor attempt that replaced this entry since the drain snapshot. */
 function downgradeReabsorbedToIntent(entry: PendingNativeLock, nowMs: number): void {
-  const stash = loadStash();
-  const live = stash[entry.escrowId];
-  if (!live || live.oobNotes !== entry.oobNotes) return;
-  stash[entry.escrowId] = {
-    escrowId: entry.escrowId,
-    stage: "intent",
-    amountMsats: entry.amountMsats,
-    federationId: entry.federationId,
-    spendTimeoutSecs: entry.spendTimeoutSecs,
-    lockOpts: entry.lockOpts,
-    attempts: 0,
-    createdAt: nowMs,
-  };
-  saveStash(stash);
+  try {
+    const stash = loadStashStrict();
+    const live = stash[entry.escrowId];
+    if (!live || live.oobNotes !== entry.oobNotes) return;
+    stash[entry.escrowId] = {
+      escrowId: entry.escrowId,
+      stage: "intent",
+      amountMsats: entry.amountMsats,
+      federationId: entry.federationId,
+      spendTimeoutSecs: entry.spendTimeoutSecs,
+      lockOpts: entry.lockOpts,
+      attempts: 0,
+      createdAt: nowMs,
+    };
+    saveStash(stash);
+  } catch (e) {
+    console.error("[chama] pending-native-locks: downgradeReabsorbedToIntent failed (stash kept):", e);
+  }
 }
 
 function noteKept(
@@ -759,12 +798,16 @@ function noteKept(
   reason: string,
   opts: { bumpAttempts: boolean },
 ): void {
-  const stash = loadStash();
-  const entry = stash[escrowId];
-  if (!entry) return;
-  if (opts.bumpAttempts) entry.attempts += 1;
-  entry.lastError = reason.slice(0, 500);
-  saveStash(stash);
+  try {
+    const stash = loadStashStrict();
+    const entry = stash[escrowId];
+    if (!entry) return;
+    if (opts.bumpAttempts) entry.attempts += 1;
+    entry.lastError = reason.slice(0, 500);
+    saveStash(stash);
+  } catch (e) {
+    console.warn(`[chama] native-lock recovery noteKept skipped for ${escrowId} (stash unreadable):`, e);
+  }
   console.warn(`[chama] native-lock recovery kept ${escrowId}: ${reason}`);
 }
 
@@ -824,6 +867,17 @@ async function drainPendingNativeLocksInner(
         return recoverPendingNativeLock(live, deps);
       });
       if (outcome === null) continue;
+      if (
+        outcome === "cleared-committed" ||
+        outcome === "reabsorbed" ||
+        outcome === "cleared-dead-notes"
+      ) {
+        try {
+          deps.onSettled?.(snapshot.escrowId, outcome);
+        } catch (e) {
+          console.warn(`[chama] native-lock drain onSettled failed for ${snapshot.escrowId}:`, e);
+        }
+      }
       summary.attempted++;
       if (outcome === "reabsorbed") summary.reabsorbed++;
       else if (outcome === "cleared-committed") summary.clearedCommitted++;

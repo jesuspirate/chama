@@ -11393,6 +11393,7 @@ console.log("\n── Fedi fund-and-lock recovery (fund-loss guard) ──");
 
   // 8. Boot drain: a funding stash with no published LOCK → re-absorbed on init.
   {
+    setLocalStorageUserScope("fedi_drain_test");
     clearAllPendingFundings();
     const originalWindow = (globalThis as any).window;
     try {
@@ -11416,11 +11417,13 @@ console.log("\n── Fedi fund-and-lock recovery (fund-loss guard) ──");
       if (originalWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = originalWindow;
       clearAllPendingFundings();
+      setLocalStorageUserScope(null);
     }
   }
 
   // 9. Boot drain outside a Fedi runtime: no receive primitive → entry untouched.
   {
+    setLocalStorageUserScope("fedi_drain_test");
     clearAllPendingFundings();
     const originalWindow = (globalThis as any).window;
     try {
@@ -11435,6 +11438,7 @@ console.log("\n── Fedi fund-and-lock recovery (fund-loss guard) ──");
       if (originalWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = originalWindow;
       clearAllPendingFundings();
+      setLocalStorageUserScope(null);
     }
   }
 }
@@ -11509,6 +11513,7 @@ console.log("\n── Native lock crash-safety: pending-native-locks (#37) ─�
     ({ status: lockHash ? "locked" : "created", lock: { notesHash: lockHash } }) as any;
 
   // 1. Lifecycle: intent → spent → publish-attempted → clear.
+  setLocalStorageUserScope("native_lock_test");
   {
     clearAllPendingNativeLocks();
     assertNativeLockStashWritable(); // must not throw under the stub
@@ -12114,6 +12119,7 @@ console.log("\n── Native lock crash-safety: pending-native-locks (#37) ─�
       "createEscrowLockFromNotes refuses cross-federation Fedi ecash before publishing LOCK");
     await client.cleanup();
   }
+  setLocalStorageUserScope(null);
 }
 
 // ── 30. setUserCommunitySlug LOCALSTORAGE ROUNDTRIP ─────────────────────
@@ -18371,20 +18377,25 @@ console.log("\n── V7 PRE-SEND INTENT + RECONCILE-BY-ESCROW ──");
   {
     const journalMod = await import("../payments/payout-journal.js");
     (globalThis as any).localStorage.clear();
-    journalMod.recordPayoutIntent({ escrowId: "esc_v7_real", amountMsats: 42_000 });
-    assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "intent",
-      "real journal: recordPayoutIntent persists an intent record");
-    journalMod.recordPayoutSubmitted({ escrowId: "esc_v7_real", operationId: "op_r1" });
-    assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "submitted",
-      "real journal: intent upgrades to submitted");
-    journalMod.recordPayoutIntent({ escrowId: "esc_v7_real" });
-    assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "submitted",
-      "real journal: a retry's pre-send intent NEVER downgrades submitted");
-    journalMod.markPayoutSettled("esc_v7_real", "op_r1");
-    journalMod.recordPayoutIntent({ escrowId: "esc_v7_real" });
-    assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "settled",
-      "real journal: a retry's pre-send intent NEVER downgrades settled");
-    journalMod.clearAllPayoutRecords();
+    setLocalStorageUserScope("payout_journal_test");
+    try {
+      journalMod.recordPayoutIntent({ escrowId: "esc_v7_real", amountMsats: 42_000 });
+      assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "intent",
+        "real journal: recordPayoutIntent persists an intent record");
+      journalMod.recordPayoutSubmitted({ escrowId: "esc_v7_real", operationId: "op_r1" });
+      assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "submitted",
+        "real journal: intent upgrades to submitted");
+      journalMod.recordPayoutIntent({ escrowId: "esc_v7_real" });
+      assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "submitted",
+        "real journal: a retry's pre-send intent NEVER downgrades submitted");
+      journalMod.markPayoutSettled("esc_v7_real", "op_r1");
+      journalMod.recordPayoutIntent({ escrowId: "esc_v7_real" });
+      assert(journalMod.getPayoutRecord("esc_v7_real")?.status === "settled",
+        "real journal: a retry's pre-send intent NEVER downgrades settled");
+      journalMod.clearAllPayoutRecords();
+    } finally {
+      setLocalStorageUserScope(null);
+    }
   }
 }
 
@@ -18397,9 +18408,10 @@ console.log("\n── PAYOUT JOURNAL FAIL-CLOSED ──");
   const journalMod = await import("../payments/payout-journal.js");
   const KEY = "chama_payout_journal_v1";
   const original = (globalThis as any).localStorage;
+  setLocalStorageUserScope("payout_journal_fail_closed_test");
   // Storage whose WRITES throw (reads work), simulating quota/private-mode.
   const store: Record<string, string> = {
-    [KEY]: JSON.stringify({ e_keep: { escrowId: "e_keep", status: "submitted", createdAt: 0 } }),
+    [scopedStorageKey(KEY)]: JSON.stringify({ e_keep: { escrowId: "e_keep", status: "submitted", createdAt: 0 } }),
   };
   (globalThis as any).localStorage = {
     getItem: (k: string) => (k in store ? store[k] : null),
@@ -18430,6 +18442,7 @@ console.log("\n── PAYOUT JOURNAL FAIL-CLOSED ──");
       "clearPayoutRecord does NOT throw on a write failure (failed clear keeps the guard — fund-safe)");
   } finally {
     (globalThis as any).localStorage = original;
+    setLocalStorageUserScope(null);
   }
 }
 
@@ -24828,6 +24841,7 @@ function makeFundSafetyWallet(overrides: {
 }
 
 // ── C12 · invariant_mint-mutex__drain_waits_for_fund ──────────────────────
+setLocalStorageUserScope("pending_redemptions_test");
 {
   const { FedimintClient } = await import("../fedimint/fedimint-client.js");
   clearAllPendingRedemptions();
@@ -25161,10 +25175,10 @@ function makeFundSafetyWallet(overrides: {
   {
     // attempts is only bumped by real drains; simulate an exhausted entry
     // by editing the stash JSON the way 12 failed boots would have.
-    const raw = (globalThis as any).localStorage.getItem(PENDING_REDEMPTIONS_KEY);
+    const raw = (globalThis as any).localStorage.getItem(scopedStorageKey(PENDING_REDEMPTIONS_KEY));
     const stash = JSON.parse(raw);
     stash["exhausted"].attempts = MAX_DRAIN_ATTEMPTS;
-    (globalThis as any).localStorage.setItem(PENDING_REDEMPTIONS_KEY, JSON.stringify(stash));
+    (globalThis as any).localStorage.setItem(scopedStorageKey(PENDING_REDEMPTIONS_KEY), JSON.stringify(stash));
   }
 
   const stranded = listStrandedRedemptions();
@@ -25716,6 +25730,7 @@ function makeProbeClient(opts: {
     "reconcile: resolveUnresolvedCredit can NEVER archive a poisoned (possibly-live) note");
   clearAllPendingRedemptions();
 }
+setLocalStorageUserScope(null);
 
 // ── C14 · invariant_no-wipe__unknown_balance_refuses ──────────────────────
 {
