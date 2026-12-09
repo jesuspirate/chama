@@ -174,6 +174,7 @@ public class MainActivity extends BridgeActivity {
         // travels by environment, never argv, and reaches only this app's
         // WebView through ChamaDevicePlugin.bridgeToken().
         builder.environment().put("CHAMA_BRIDGE_AUTH_TOKEN", bridgeAuthToken());
+        builder.environment().put("CHAMA_BRIDGE_ALLOWED_ORIGINS", "https://localhost");
         builder.environment().put("LD_LIBRARY_PATH", getApplicationInfo().nativeLibraryDir);
 
         try {

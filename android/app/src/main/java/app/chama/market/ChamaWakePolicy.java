@@ -15,7 +15,10 @@ final class ChamaWakePolicy {
         // Chat event IDs and wake event IDs deduplicate replay, not notification slots.
         if (reason.startsWith("joined:")) return "joined";
         if (reason.startsWith("chat:")) return "chat";
-        if (reason.startsWith("wake:")) return reason.split(":")[1];
+        if (reason.startsWith("wake:")) {
+            String[] parts = reason.split(":", -1);
+            return (parts.length > 1 && !parts[1].isEmpty()) ? parts[1] : "wake";
+        }
         return reason;
     }
     static boolean replacesState(String trade, String tag, String group) {
