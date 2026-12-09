@@ -103,6 +103,7 @@ export function hasValidSettlementSignatureForRole(
     const tx = btc.Transaction.fromPSBT(base64.decode(psbt), {
       allowUnknown: true, allowUnknownOutputs: true,
     });
+    if (tx.inputsLength === 0) return false;
     const prevouts = Array.from({ length: tx.inputsLength }, (_, index) => tx.getInput(index).witnessUtxo);
     if (prevouts.some(output => !output)) return false;
     const scripts = prevouts.map(output => output!.script);
@@ -125,6 +126,14 @@ export function hasValidSettlementSignatureForRole(
     }
     return true;
   } catch { return false; }
+}
+
+function hasValidCoopSignatures(
+  psbt: string,
+  escrow: OnchainEscrow,
+): boolean {
+  return hasValidSettlementSignatureForRole(psbt, escrow, Role.BUYER, "coop")
+    && hasValidSettlementSignatureForRole(psbt, escrow, Role.SELLER, "coop");
 }
 
 function hasValidDisputeSignatures(
@@ -179,6 +188,9 @@ export function finalizableCoopSettlement(
   for (const attempt of attempts) {
     try {
       const psbt = combineSettlementPsbts(attempt);
+      if (!hasValidCoopSignatures(psbt, expectation.escrow)) {
+        throw new Error("Cooperative settlement requires valid buyer and seller signatures");
+      }
       return { psbt, rawTx: finalizeSettlement([psbt]) };
     } catch { /* below threshold or incompatible/poisoned revision */ }
   }
@@ -276,6 +288,7 @@ export function finalCoopSettlementProof(
     if (!verifySettlementPsbt(message.payload.psbt, {
       escrow, utxos, destination, maxFeeSats: total, network,
     }).ok) return null;
+    if (!hasValidCoopSignatures(message.payload.psbt, escrow)) return null;
     finalizeSettlement([message.payload.psbt]);
     return {
       txid: settlementUnsignedId(message.payload.psbt), destination, sats: tx.getOutput(0).amount!.toString(),
