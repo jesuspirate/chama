@@ -526,7 +526,7 @@ export function AtomicFundingModal({
             setSavedNwcConnections(listSavedNwcConnections());
           } catch {}
         }
-        setTimeout(() => onClose(terminal), 1200);
+        scheduleAutoClose(terminal, 1200);
       } else if (terminal.kind === "aborted") {
         // No callback — user already triggered close.
       }
@@ -548,28 +548,45 @@ export function AtomicFundingModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [retryToken, fundingMethod]);
 
+  const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closedRef = useRef(false);
+  const closeOnce = (terminal: FundAndLockTerminal) => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    if (autoCloseTimerRef.current) {
+      clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = null;
+    }
+    onClose(terminal);
+  };
+  const scheduleAutoClose = (terminal: FundAndLockTerminal, delayMs: number) => {
+    if (closedRef.current) return;
+    if (autoCloseTimerRef.current) clearTimeout(autoCloseTimerRef.current);
+    autoCloseTimerRef.current = setTimeout(() => {
+      autoCloseTimerRef.current = null;
+      closeOnce(terminal);
+    }, delayMs);
+  };
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    return () => {
+      closedRef.current = true;
+      if (autoCloseTimerRef.current) {
+        clearTimeout(autoCloseTimerRef.current);
+        autoCloseTimerRef.current = null;
+      }
+    };
   }, []);
 
-  // 1Hz tick for the countdown timer when an invoice is live.
+  // 1Hz tick for the countdown timer when an invoice or seat hold is live.
   useEffect(() => {
-    if (
-      phase.kind !== "awaiting-payment" &&
-      phase.kind !== "mint-confirming" &&
-      phase.kind !== "mint-confirming-slow" && phase.kind !== "expired"
-    ) {
-      return;
-    }
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [phase.kind]);
+  }, []);
 
   const handleCancel = () => {
     abortRef.current?.abort();
     settledRef.current = true;
-    onClose({ kind: "aborted" });
+    closeOnce({ kind: "aborted" });
   };
 
   const handleRegenerate = () => {
@@ -632,7 +649,7 @@ export function AtomicFundingModal({
     try {
       await lockAndPublish(escrowId, { savedHandleId, paymentDetailsInChat, selectedItems });
       setPhase({ kind: "locked" });
-      setTimeout(() => onClose({ kind: "locked" }), 1200);
+      scheduleAutoClose({ kind: "locked" }, 1200);
     } catch (e: any) {
       setPhase({ kind: "lock-failed", error: errorText(e, t("fund.lockFailedFallback")) });
     } finally {

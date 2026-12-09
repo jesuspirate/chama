@@ -186,7 +186,7 @@ if [ -n "$SET_VERSION" ]; then
   NEW_VERSION="$SET_VERSION"
 else
   NEW_VERSION="$(node -e '
-    const c = require("./package.json").version.split(".").map(Number);
+    const c = require("./package.json").version.split("-")[0].split(".").map(Number);
     const b = process.argv[1];
     if (b === "major") { c[0]++; c[1] = 0; c[2] = 0; }
     else if (b === "minor") { c[1]++; c[2] = 0; }
@@ -207,7 +207,7 @@ if [ -z "$SET_VERSION" ] && [ "$BUMP_EXPLICIT" != "1" ]; then
   INFERRED="$(node -e '
     const fs = require("fs");
     const dir = process.argv[1];
-    const cur = process.argv[2].split(".").map(Number);
+    const cur = process.argv[2].split("-")[0].split(".").map(Number);
     const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
     let best = null, files = [];
     try { files = fs.readdirSync(dir); } catch { process.exit(0); }
@@ -277,8 +277,7 @@ esac
 
 # ── Assemble the release:all flag list (overridable) ──────────────────────
 if [ -n "${CHAMA_RELEASE_FLAGS:-}" ]; then
-  # shellcheck disable=SC2206
-  RELEASE_FLAGS=($CHAMA_RELEASE_FLAGS)
+  read -r -a RELEASE_FLAGS <<< "$CHAMA_RELEASE_FLAGS"
 else
   RELEASE_FLAGS=(--github-release --clobber --zapstore --gpg-key "$CHAMA_GPG_KEY" --notes-file "$REL_NOTES")
   [ "$HAVE_ZAP" = "1" ] && RELEASE_FLAGS+=(--zapstore-notes-file "$ZAP_NOTES")

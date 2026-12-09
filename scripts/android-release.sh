@@ -175,7 +175,10 @@ verify_checksum_signature() {
     return 1
   fi
 
+  command -v gpg >/dev/null 2>&1 || return 1
+
   if grep -q '^-----BEGIN PGP SIGNED MESSAGE-----' "$ASC_FILE"; then
+    gpg --verify "$ASC_FILE" >/dev/null 2>&1 || return 1
     local signed_payload
     signed_payload=$(
       awk '
@@ -189,11 +192,7 @@ verify_checksum_signature() {
     return $?
   fi
 
-  if command -v gpg >/dev/null 2>&1; then
-    gpg --verify "$ASC_FILE" "$SHA_FILE" >/dev/null 2>&1
-  else
-    return 1
-  fi
+  gpg --verify "$ASC_FILE" "$SHA_FILE" >/dev/null 2>&1
 }
 
 write_default_release_notes() {
@@ -531,7 +530,7 @@ ABI_RELEASE_SUFFIX=""
 if [ "$EXPECTED_ANDROID_ABI" != "arm64-v8a" ]; then
   ABI_RELEASE_SUFFIX="-$EXPECTED_ANDROID_ABI"
 fi
-RELEASE_DIR="${RELEASE_DIR:-/private/tmp/chama-$TAG$ABI_RELEASE_SUFFIX-release-assets}"
+RELEASE_DIR="${RELEASE_DIR:-${TMPDIR:-/tmp}/chama-$TAG$ABI_RELEASE_SUFFIX-release-assets}"
 RELEASE_APK="$RELEASE_DIR/app-release.apk"
 SHA_FILE="$RELEASE_DIR/app-release.apk.sha256"
 ASC_FILE="$SHA_FILE.asc"
@@ -610,7 +609,7 @@ fi
 # A normal Chama APK is currently about 53 MiB. Refuse a surprising payload
 # increase before anything can be signed or uploaded (v5.0.0 reached 139 MiB
 # after draft images were accidentally placed under public/).
-APK_BYTES=$(stat -f '%z' "$APK_PATH")
+APK_BYTES=$(wc -c < "$APK_PATH" | tr -d '[:space:]')
 APK_LIMIT_BYTES=$((75 * 1024 * 1024))
 if [ "$APK_BYTES" -gt "$APK_LIMIT_BYTES" ]; then
   APK_MIB=$((APK_BYTES / 1024 / 1024))
@@ -803,8 +802,12 @@ else
   echo "⚠️  No checksum signature found at $ASC_FILE; uploading APK + SHA only."
 fi
 
+EXISTING_RELEASE=0
+EXISTING_IS_DRAFT="false"
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-  echo "🔁 Uploading assets to existing GitHub Release $TAG..."
+  EXISTING_RELEASE=1
+  EXISTING_IS_DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft -q .isDraft 2>/dev/null || echo false)"
+  echo "🔁 Uploading assets to existing GitHub Release $TAG (draft=$EXISTING_IS_DRAFT)..."
 else
   echo "🚀 Creating GitHub Release $TAG..."
   if [ -n "$NOTES_FILE" ]; then
@@ -821,6 +824,17 @@ if [ "$CLOBBER" = "1" ]; then
   UPLOAD_ARGS+=(--clobber)
 fi
 gh "${UPLOAD_ARGS[@]}"
+
+if [ "$EXISTING_RELEASE" = "1" ] && [ "$EXISTING_IS_DRAFT" = "true" ]; then
+  echo "🚀 Publishing existing draft GitHub Release $TAG with release notes..."
+  if [ -n "$NOTES_FILE" ]; then
+    gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file "$NOTES_FILE" --draft=false
+  else
+    DEFAULT_NOTES_FILE="$RELEASE_DIR/github-release-notes.md"
+    write_default_release_notes "$DEFAULT_NOTES_FILE"
+    gh release edit "$TAG" --repo "$REPO" --title "$TAG" --notes-file "$DEFAULT_NOTES_FILE" --draft=false
+  fi
+fi
 
 echo "✅ GitHub Release $TAG has Android assets."
 

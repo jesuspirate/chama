@@ -48,6 +48,7 @@ export default function QRScanner({ onScan, onClose, pasteTitle, pastePlaceholde
         });
         if (!mounted) { stream.getTracks().forEach(t => t.stop()); return; }
         streamRef.current = stream;
+        setScanning(true);
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           videoRef.current.play();
@@ -154,7 +155,7 @@ export default function QRScanner({ onScan, onClose, pasteTitle, pastePlaceholde
               borderRadius: 8, color: "#000", fontFamily: "monospace", fontSize: 13,
               fontWeight: 700, cursor: "pointer",
             }}>{t("browse.submit")}</button>
-            <button onClick={() => { setPasteMode(false); setError(null); }} style={{
+            <button onClick={() => { setError(null); setScanning(true); setPasteMode(false); }} style={{
               padding: "12px 20px", background: "#1e1e2e", border: "1px solid #333",
               borderRadius: 8, color: "#999", fontFamily: "monospace", fontSize: 12, cursor: "pointer",
             }}>{t("browse.camera")}</button>

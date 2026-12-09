@@ -60,7 +60,8 @@ BUNDLE_SIZE="$(du -sh "$STAGE" | awk '{print $1}')"
 echo "▶ staged $COUNT live files ($BUNDLE_SIZE) from landing/deploy-files.txt"
 # Content checksums avoid re-uploading unchanged assets when VPS mtimes differ
 # from the local design workspace.
-RSYNC_ARGS=(-rzc --delete --itemize-changes -e "ssh -i $DEPLOY_KEY")
+printf -v RSYNC_SSH 'ssh -i %q' "$DEPLOY_KEY"
+RSYNC_ARGS=(-rzc --delete --itemize-changes -e "$RSYNC_SSH")
 if [ "$DRY" = "1" ]; then
   RSYNC_ARGS+=(--dry-run)
   echo "▶ dry-run incremental sync; the VPS will not be changed"
