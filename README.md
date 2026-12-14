@@ -123,6 +123,8 @@ Chama handles real signing keys, bearer ecash, Lightning invoices, and Bitcoin t
 
 Security-sensitive dependencies are pinned or overridden in `package.json`; `npm run audit:deps` documents the repository's dependency policy.
 
+To report a vulnerability privately, see [SECURITY.md](SECURITY.md).
+
 ## License
 
 [MIT](LICENSE)
