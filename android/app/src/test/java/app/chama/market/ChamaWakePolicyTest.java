@@ -42,4 +42,9 @@ public class ChamaWakePolicyTest {
             assertEquals("shown", ChamaWakePolicy.verdict(true, false, true, false, posted.getOrDefault(id, 0L), 200_000));
         assertEquals("shown", ChamaWakePolicy.verdict(true, false, true, false, 195_000, 200_000));
     }
+    @Test public void malformedWakeTagNeverThrows() {
+        assertEquals("wake", ChamaWakePolicy.reason("sm_a", "sm_a:wake:"));
+        assertEquals("wake", ChamaWakePolicy.reason("sm_a", "wake:"));
+        assertEquals("locked", ChamaWakePolicy.reason("sm_a", "sm_a:wake:locked:ev1"));
+    }
 }
