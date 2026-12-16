@@ -2,12 +2,13 @@ import { captureReplay } from "../protocol/replay-capture.test-helper.js";
 const replayEventChain = captureReplay("src/escrow-engine/onchain-safety.tests.ts");
 import assert from 'node:assert/strict';
 import * as btc from '@scure/btc-signer';
+import { tapLeafHash } from '@scure/btc-signer/payment.js';
 import { base64 } from '@scure/base';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { safetyFixture } from '../../scripts/lib/escrow-safety-fixture.js';
 import { applyEvent } from './state-machine.js';
-import { EscrowEventKind as Kind, EscrowStatus, Role, getEffectiveParticipantAt, type LockPayload } from './types.js';
+import { EscrowEventKind as Kind, EscrowStatus, Outcome, Role, getEffectiveParticipantAt, type LockPayload } from './types.js';
 import { deriveOnchainView } from './onchain-escrow-view.js';
 import { pendingOnchainLockRecoveries } from './onchain-lock-recovery.js';
 import { buildOnchainEscrow } from '../bond-multisig/onchain-escrow.js';
@@ -17,7 +18,7 @@ import { SIGNET } from '../bond-multisig/multisig.js';
 import { esploraRequiredFeeRate } from '../bond-multisig/fund-watcher.js';
 import { scanOnchainPayout } from '../bond-multisig/onchain-payout-wallet.js';
 import { buildSettlementPsbt, coSignSettlement, finalizeSettlement, verifySettlementPsbt } from '../bond-multisig/onchain-escrow-settle.js';
-import { finalRefundSettlementProof, finalCoopSettlementProof, confirmedRefundTxid, hasValidSettlementSignatureForRole } from './onchain-settlement-transport.js';
+import { finalRefundSettlementProof, finalCoopSettlementProof, finalizableCoopSettlement, confirmedRefundTxid, hasValidSettlementSignatureForRole } from './onchain-settlement-transport.js';
 
 const WORDS = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const b = deriveEscrowSigningKey(WORDS, 'buyer', { network: SIGNET });
@@ -214,3 +215,118 @@ assert.equal((await scanOnchainPayout(pendingCandidate, pendingFetch)).balanceSa
 const pendingPayout = await scanOnchainPayout(pendingCandidate, pendingFetch, true);
 assert.equal(pendingPayout.balanceSats, 100000n);
 assert.equal(pendingPayout.hasUnconfirmed, true);
+
+// Forged 64-byte coop signatures pass @scure's tx.finalize() presence check,
+// so cooperative proof and finalization must verify real Schnorr signatures.
+{
+  const coopExpectation = {
+    escrow: fixture.escrow,
+    utxos,
+    destination: buyerDestination,
+    maxFeeSats: 3000n,
+    network: SIGNET,
+  };
+  const unsignedCoop = buildSettlementPsbt({ ...coopExpectation, feeSats: 1000n });
+  const buyerPartial = coSignSettlement(unsignedCoop, b.priv);
+  const sellerPartial = coSignSettlement(unsignedCoop, s.priv);
+  const forgedTx = btc.Transaction.fromPSBT(base64.decode(unsignedCoop), {
+    allowUnknown: true,
+    allowUnknownOutputs: true,
+  });
+  const coopLeafHash = tapLeafHash(fixture.escrow.leaves.coop);
+  forgedTx.updateInput(0, {
+    tapScriptSig: [
+      [{ pubKey: b.xonly, leafHash: coopLeafHash }, new Uint8Array(64).fill(0x11)],
+      [{ pubKey: s.xonly, leafHash: coopLeafHash }, new Uint8Array(64).fill(0x22)],
+    ],
+  });
+  const forgedCoopPsbt = base64.encode(forgedTx.toPSBT());
+  assert(verifySettlementPsbt(forgedCoopPsbt, coopExpectation).ok, 'forged sigs still pass structural PSBT checks');
+  assert(finalizeSettlement([forgedCoopPsbt]).length > 0, 'precondition: @scure finalize() does not verify Schnorr sigs');
+
+  const forgedEvent = fixture.event(Kind.SETTLEMENT, 'seller', {
+    type: 'escrow:settlement',
+    leaf: 'coop',
+    role: Role.SELLER,
+    final: true,
+    psbt: forgedCoopPsbt,
+  });
+  assert.equal(
+    finalCoopSettlementProof(forgedEvent as any, lockTerms, Role.BUYER, [forgedEvent as any], fixture.pks.buyer),
+    null,
+    'finalCoopSettlementProof must reject forged 64-byte tapScriptSig entries',
+  );
+  assert.equal(
+    finalizableCoopSettlement([forgedEvent as any], coopExpectation),
+    null,
+    'finalizableCoopSettlement must reject a forged cooperative PSBT',
+  );
+
+  // Even when a forged PSBT is newest, finalizableCoopSettlement must skip it
+  // and combine the valid partial signatures from buyer and seller instead.
+  const buyerMsg = fixture.event(Kind.SETTLEMENT, 'buyer', {
+    type: 'escrow:settlement',
+    leaf: 'coop',
+    role: Role.BUYER,
+    psbt: buyerPartial,
+  });
+  const sellerMsg = fixture.event(Kind.SETTLEMENT, 'seller', {
+    type: 'escrow:settlement',
+    leaf: 'coop',
+    role: Role.SELLER,
+    psbt: sellerPartial,
+  });
+  const combined = finalizableCoopSettlement(
+    [buyerMsg as any, sellerMsg as any, forgedEvent as any],
+    coopExpectation,
+  );
+  assert(combined, 'valid partial signatures must still finalize despite a newer forged revision');
+  assert(hasValidSettlementSignatureForRole(combined.psbt, fixture.escrow, Role.BUYER, 'coop'));
+  assert(hasValidSettlementSignatureForRole(combined.psbt, fixture.escrow, Role.SELLER, 'coop'));
+
+  // State machine: forged coop SETTLEMENT(final=true) + COMPLETE cannot lock an
+  // APPROVED trade into terminal COMPLETED to block SETTLEMENT_STALLED arbitration.
+  const nowSec = Math.floor(Date.now() / 1000);
+  const v1 = fixture.event(Kind.VOTE, 'buyer', {
+    type: 'escrow:vote',
+    role: Role.BUYER,
+    outcome: Outcome.RELEASE,
+    votedAt: nowSec,
+  });
+  fixture.apply(v1);
+  const v2 = fixture.event(Kind.VOTE, 'seller', {
+    type: 'escrow:vote',
+    role: Role.SELLER,
+    outcome: Outcome.RELEASE,
+    votedAt: nowSec + 1,
+  });
+  fixture.apply(v2);
+  const resolve = fixture.event(Kind.RESOLVE, 'buyer', {
+    type: 'escrow:resolve',
+    outcome: Outcome.RELEASE,
+    majority: [Role.BUYER, Role.SELLER],
+    arbiterInvolved: false,
+    resolvedAt: nowSec + 2,
+  });
+  fixture.apply(resolve);
+  assert.equal(fixture.state.status, EscrowStatus.APPROVED);
+
+  const forgedSettlement = fixture.event(Kind.SETTLEMENT, 'seller', {
+    type: 'escrow:settlement',
+    leaf: 'coop',
+    role: Role.SELLER,
+    final: true,
+    psbt: forgedCoopPsbt,
+  });
+  fixture.apply(forgedSettlement);
+  const forgedComplete = fixture.event(
+    Kind.COMPLETE,
+    'seller',
+    { type: 'escrow:complete', completedAt: nowSec + 3 },
+    [['settlement', forgedSettlement.raw.id]],
+  );
+  const forgedApplied = applyEvent(fixture.state, forgedComplete);
+  assert.equal(forgedApplied.ok, false, 'COMPLETE referencing a forged cooperative settlement must be rejected');
+  assert.equal(fixture.state.status, EscrowStatus.APPROVED, 'trade remains APPROVED so arbitration stays available');
+}
+
