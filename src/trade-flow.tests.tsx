@@ -28,12 +28,14 @@ import { canOfferClaim } from './ui/decisions.js';
 import { LangProvider, LANGS } from './i18n/index.js';
 import { setSimMode } from './sim/simMode.js';
 import { clearEventCache } from './escrow-engine/escrow-event-cache.js';
+import { setLocalStorageUserScope } from './storage/user-scope.js';
 const storage = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
   getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k),
 } });
 const sellerKey = new Uint8Array(32).fill(71), buyerKey = new Uint8Array(32).fill(72), arbiterKey = new Uint8Array(32).fill(73);
 const sellerPk = getPublicKey(sellerKey), buyerPk = getPublicKey(buyerKey), arbiterPk = getPublicKey(arbiterKey);
+setLocalStorageUserScope(sellerPk);
 class Relay {
   static all: Relay[] = []; static events: NostrEvent[] = []; static votes: { socket: Relay; event: NostrEvent }[] = [];
   onopen?: (e: Event) => void; onmessage?: (e: MessageEvent) => void;

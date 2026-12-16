@@ -70,6 +70,7 @@ export function getStrictScopedStorageItem(baseKey: string): string | null {
   try {
     if (typeof localStorage === "undefined") return null;
     const scope = getLocalStorageUserScope();
+    if (!scope) return null;
     return localStorage.getItem(scopedStorageKey(baseKey, scope));
   } catch {
     return null;
@@ -90,12 +91,16 @@ export function readStrictScopedStorageItem(baseKey: string): string | null {
 /** Strict counterparts preserve any quarantined legacy key. */
 export function setStrictScopedStorageItem(baseKey: string, value: string): void {
   if (typeof localStorage === "undefined") return;
-  localStorage.setItem(scopedStorageKey(baseKey), value);
+  const scope = getLocalStorageUserScope();
+  if (!scope) throw new Error("Sign in to save recovery state for your account.");
+  localStorage.setItem(scopedStorageKey(baseKey, scope), value);
 }
 
 export function removeStrictScopedStorageItem(baseKey: string): void {
   if (typeof localStorage === "undefined") return;
-  localStorage.removeItem(scopedStorageKey(baseKey));
+  const scope = getLocalStorageUserScope();
+  if (!scope) return;
+  localStorage.removeItem(scopedStorageKey(baseKey, scope));
 }
 
 /** Claim a pre-connect legacy value into the active user scope, even if

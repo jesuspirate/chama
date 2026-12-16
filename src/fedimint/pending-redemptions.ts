@@ -182,11 +182,11 @@ function isConsumedCreditUnconfirmed(
     || msg.includes("mint notes were consumed by the federation");
 }
 
-function loadStashStrict(read: (key: string) => string | null = getStrictScopedStorageItem): Stash {
+function loadStashStrict(read: (key: string) => string | null = readStrictScopedStorageItem): Stash {
   const raw = read(PENDING_REDEMPTIONS_KEY);
   if (!raw) return {};
   const parsed: unknown = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Pending-redemption stash is unreadable");
   }
   return parsed as Stash;
@@ -194,7 +194,7 @@ function loadStashStrict(read: (key: string) => string | null = getStrictScopedS
 
 function loadStash(): Stash {
   try {
-    return loadStashStrict();
+    return loadStashStrict(getStrictScopedStorageItem);
   } catch (e) {
     console.warn("[chama] pending-redemptions: loadStash failed:", e);
     return {};
@@ -202,17 +202,7 @@ function loadStash(): Stash {
 }
 
 function saveStash(stash: Stash): void {
-  try {
-    setStrictScopedStorageItem(PENDING_REDEMPTIONS_KEY, JSON.stringify(stash));
-  } catch (e) {
-    // QuotaExceededError is the main concern here. We surface it loudly
-    // because failing to persist oobNotes defeats the whole point of
-    // this module.
-    console.error(
-      "[chama] pending-redemptions: saveStash failed — stash may be lost:",
-      e
-    );
-  }
+  setStrictScopedStorageItem(PENDING_REDEMPTIONS_KEY, JSON.stringify(stash));
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -232,7 +222,7 @@ export function stashPendingRedemption(input: {
   notesHash: string;
   amountMsats: number;
 }): void {
-  const stash = loadStash();
+  const stash = loadStashStrict();
   const existing = stash[input.escrowId];
   stash[input.escrowId] = {
     escrowId: input.escrowId,
@@ -273,11 +263,15 @@ export function stashPendingRedemption(input: {
  * successful redeem/balance-confirmed path.
  */
 export function clearPendingRedemption(escrowId: string): void {
-  const stash = loadStash();
-  if (stash[escrowId]) {
-    delete stash[escrowId];
-    saveStash(stash);
-    console.info(`[claim-trace] pending-clear escrowId=${escrowId}`);
+  try {
+    const stash = loadStashStrict();
+    if (stash[escrowId]) {
+      delete stash[escrowId];
+      saveStash(stash);
+      console.info(`[claim-trace] pending-clear escrowId=${escrowId}`);
+    }
+  } catch (e) {
+    console.error("[chama] pending-redemptions: clear failed (stash kept):", e);
   }
 }
 
@@ -287,15 +281,19 @@ export function markPendingRedemptionCredited(
   escrowId: string,
   nowMs = Date.now(),
 ): void {
-  const stash = loadStash();
-  const entry = stash[escrowId];
-  if (!entry) return;
-  entry.creditedAt = entry.creditedAt ?? nowMs;
-  delete entry.lastError;
-  delete entry.poisonedAt;
-  delete entry.unresolvedCredit;
-  saveStash(stash);
-  console.info(`[claim-trace] pending-credited escrowId=${escrowId}`);
+  try {
+    const stash = loadStashStrict();
+    const entry = stash[escrowId];
+    if (!entry) return;
+    entry.creditedAt = entry.creditedAt ?? nowMs;
+    delete entry.lastError;
+    delete entry.poisonedAt;
+    delete entry.unresolvedCredit;
+    saveStash(stash);
+    console.info(`[claim-trace] pending-credited escrowId=${escrowId}`);
+  } catch (e) {
+    console.error("[chama] pending-redemptions: markCredited failed (stash kept):", e);
+  }
 }
 
 /** Snapshot of all current entries. For UI / debug / tests. */
@@ -316,18 +314,23 @@ export function listPendingRedemptionsStrict(): PendingRedemption[] {
  * accepted as identity because two independent notes may have the same value. */
 export function clearPendingRedemptionsMatchingNotes(oobNotes: string): string[] {
   if (!oobNotes) return [];
-  const stash = loadStash();
-  const cleared: string[] = [];
-  for (const [escrowId, entry] of Object.entries(stash)) {
-    if (entry.oobNotes !== oobNotes) continue;
-    delete stash[escrowId];
-    cleared.push(escrowId);
+  try {
+    const stash = loadStashStrict();
+    const cleared: string[] = [];
+    for (const [escrowId, entry] of Object.entries(stash)) {
+      if (entry.oobNotes !== oobNotes) continue;
+      delete stash[escrowId];
+      cleared.push(escrowId);
+    }
+    if (cleared.length > 0) {
+      saveStash(stash);
+      console.info(`[claim-trace] pending-clear matching export ids=${cleared.join(",")}`);
+    }
+    return cleared;
+  } catch (e) {
+    console.error("[chama] pending-redemptions: clearMatching failed (stash kept):", e);
+    return [];
   }
-  if (cleared.length > 0) {
-    saveStash(stash);
-    console.info(`[claim-trace] pending-clear matching export ids=${cleared.join(",")}`);
-  }
-  return cleared;
 }
 
 /**
@@ -340,12 +343,16 @@ export function clearPendingRedemptionsMatchingNotes(oobNotes: string): string[]
  * retrying, so we stop trying and preserve context for debugging.
  */
 export function markPoisoned(escrowId: string, reason: string): void {
-  const stash = loadStash();
-  const entry = stash[escrowId];
-  if (!entry) return;
-  entry.lastError = reason.slice(0, 500);
-  entry.poisonedAt = entry.poisonedAt ?? Date.now();
-  saveStash(stash);
+  try {
+    const stash = loadStashStrict();
+    const entry = stash[escrowId];
+    if (!entry) return;
+    entry.lastError = reason.slice(0, 500);
+    entry.poisonedAt = entry.poisonedAt ?? Date.now();
+    saveStash(stash);
+  } catch (e) {
+    console.error("[chama] pending-redemptions: markPoisoned failed (stash kept):", e);
+  }
 }
 
 /**
@@ -357,13 +364,17 @@ export function markPoisoned(escrowId: string, reason: string): void {
  * Surface, don't assume — in either direction.
  */
 export function markUnresolvedCredit(escrowId: string, reason: string): void {
-  const stash = loadStash();
-  const entry = stash[escrowId];
-  if (!entry) return;
-  entry.lastError = reason.slice(0, 500);
-  entry.poisonedAt = entry.poisonedAt ?? Date.now();
-  entry.unresolvedCredit = true;
-  saveStash(stash);
+  try {
+    const stash = loadStashStrict();
+    const entry = stash[escrowId];
+    if (!entry) return;
+    entry.lastError = reason.slice(0, 500);
+    entry.poisonedAt = entry.poisonedAt ?? Date.now();
+    entry.unresolvedCredit = true;
+    saveStash(stash);
+  } catch (e) {
+    console.error("[chama] pending-redemptions: markUnresolvedCredit failed (stash kept):", e);
+  }
 }
 
 /**
@@ -381,14 +392,18 @@ export function resolveUnresolvedCredit(
   escrowId: string,
   resolution: "balance-reconciled" | "user-dismissed",
 ): void {
-  const stash = loadStash();
-  const entry = stash[escrowId];
-  if (!entry || (!entry.unresolvedCredit && !isConsumedCreditUnconfirmed(entry))) return;
-  entry.unresolvedCredit = true;
-  entry.resolvedAt = entry.resolvedAt ?? Date.now();
-  entry.resolution = resolution;
-  saveStash(stash);
-  console.info(`[claim-trace] unresolved-credit reconciled escrowId=${escrowId} via=${resolution}`);
+  try {
+    const stash = loadStashStrict();
+    const entry = stash[escrowId];
+    if (!entry || (!entry.unresolvedCredit && !isConsumedCreditUnconfirmed(entry))) return;
+    entry.unresolvedCredit = true;
+    entry.resolvedAt = entry.resolvedAt ?? Date.now();
+    entry.resolution = resolution;
+    saveStash(stash);
+    console.info(`[claim-trace] unresolved-credit reconciled escrowId=${escrowId} via=${resolution}`);
+  } catch (e) {
+    console.error("[chama] pending-redemptions: resolveUnresolvedCredit failed (stash kept):", e);
+  }
 }
 
 /**
@@ -418,21 +433,26 @@ export function recordBearerProbe(
   reason?: string,
 ): string[] {
   if (!oobNotes) return [];
-  const stash = loadStash();
-  const stamped: string[] = [];
-  for (const [escrowId, entry] of Object.entries(stash)) {
-    if (entry.oobNotes !== oobNotes) continue;
-    if (verdict === "unknown" && entry.probeVerdict && entry.probeVerdict !== "unknown") continue;
-    entry.probedAt = Date.now();
-    entry.probeVerdict = verdict;
-    if (reason) entry.probeReason = reason.slice(0, 500);
-    stamped.push(escrowId);
+  try {
+    const stash = loadStashStrict();
+    const stamped: string[] = [];
+    for (const [escrowId, entry] of Object.entries(stash)) {
+      if (entry.oobNotes !== oobNotes) continue;
+      if (verdict === "unknown" && entry.probeVerdict && entry.probeVerdict !== "unknown") continue;
+      entry.probedAt = Date.now();
+      entry.probeVerdict = verdict;
+      if (reason) entry.probeReason = reason.slice(0, 500);
+      stamped.push(escrowId);
+    }
+    if (stamped.length > 0) {
+      saveStash(stash);
+      console.info(`[claim-trace] bearer-probe verdict=${verdict} ids=${stamped.join(",")}`);
+    }
+    return stamped;
+  } catch (e) {
+    console.error("[chama] pending-redemptions: recordBearerProbe failed (stash kept):", e);
+    return [];
   }
-  if (stamped.length > 0) {
-    saveStash(stash);
-    console.info(`[claim-trace] bearer-probe verdict=${verdict} ids=${stamped.join(",")}`);
-  }
-  return stamped;
 }
 
 /**
@@ -458,22 +478,27 @@ export function markPendingRedemptionsProbedDead(
   reason: string,
 ): string[] {
   if (!oobNotes) return [];
-  const stash = loadStash();
-  const marked: string[] = [];
-  for (const [escrowId, entry] of Object.entries(stash)) {
-    if (entry.oobNotes !== oobNotes) continue;
-    entry.probedAt = Date.now();
-    entry.probeVerdict = "dead";
-    entry.probeReason = reason.slice(0, 500);
-    entry.resolvedAt = entry.resolvedAt ?? Date.now();
-    entry.resolution = "probed-dead";
-    marked.push(escrowId);
+  try {
+    const stash = loadStashStrict();
+    const marked: string[] = [];
+    for (const [escrowId, entry] of Object.entries(stash)) {
+      if (entry.oobNotes !== oobNotes) continue;
+      entry.probedAt = Date.now();
+      entry.probeVerdict = "dead";
+      entry.probeReason = reason.slice(0, 500);
+      entry.resolvedAt = entry.resolvedAt ?? Date.now();
+      entry.resolution = "probed-dead";
+      marked.push(escrowId);
+    }
+    if (marked.length > 0) {
+      saveStash(stash);
+      console.info(`[claim-trace] bearer-probe dead ids=${marked.join(",")}`);
+    }
+    return marked;
+  } catch (e) {
+    console.error("[chama] pending-redemptions: markProbedDead failed (stash kept):", e);
+    return [];
   }
-  if (marked.length > 0) {
-    saveStash(stash);
-    console.info(`[claim-trace] bearer-probe dead ids=${marked.join(",")}`);
-  }
-  return marked;
 }
 
 /** A deterministic stash slot for a bearer note that has no trade behind it —
@@ -521,43 +546,48 @@ export function recordConsumedUncreditedNote(input: {
   escrowId?: string;
 }): string[] {
   if (!input.oobNotes) return [];
-  const stash = loadStash();
-  const now = Date.now();
-  const touched: string[] = [];
-  for (const [escrowId, entry] of Object.entries(stash)) {
-    if (entry.oobNotes !== input.oobNotes) continue;
-    entry.probedAt = now;
-    entry.probeVerdict = "consumed-uncredited";
-    entry.probeReason = input.reason.slice(0, 500);
-    entry.lastError = input.reason.slice(0, 500);
-    entry.poisonedAt = entry.poisonedAt ?? now;
-    entry.unresolvedCredit = true;
-    touched.push(escrowId);
+  try {
+    const stash = loadStashStrict();
+    const now = Date.now();
+    const touched: string[] = [];
+    for (const [escrowId, entry] of Object.entries(stash)) {
+      if (entry.oobNotes !== input.oobNotes) continue;
+      entry.probedAt = now;
+      entry.probeVerdict = "consumed-uncredited";
+      entry.probeReason = input.reason.slice(0, 500);
+      entry.lastError = input.reason.slice(0, 500);
+      entry.poisonedAt = entry.poisonedAt ?? now;
+      entry.unresolvedCredit = true;
+      touched.push(escrowId);
+    }
+    if (touched.length === 0) {
+      // No record holds this note — a wallet-source export. Open the question.
+      const slot = input.escrowId ?? noteSlotId(input.oobNotes);
+      stash[slot] = {
+        escrowId: slot,
+        oobNotes: input.oobNotes,
+        // No LOCK, so no chain hash to match. Recorded honestly as absent rather
+        // than filled with a plausible-looking value.
+        notesHash: "",
+        amountMsats: input.amountMsats,
+        createdAt: now,
+        attempts: 0,
+        probedAt: now,
+        probeVerdict: "consumed-uncredited",
+        probeReason: input.reason.slice(0, 500),
+        lastError: input.reason.slice(0, 500),
+        poisonedAt: now,
+        unresolvedCredit: true,
+      };
+      touched.push(slot);
+    }
+    saveStash(stash);
+    console.info(`[claim-trace] bearer-probe consumed-uncredited ids=${touched.join(",")}`);
+    return touched;
+  } catch (e) {
+    console.error("[chama] pending-redemptions: recordConsumedUncreditedNote failed (stash kept):", e);
+    return [];
   }
-  if (touched.length === 0) {
-    // No record holds this note — a wallet-source export. Open the question.
-    const slot = input.escrowId ?? noteSlotId(input.oobNotes);
-    stash[slot] = {
-      escrowId: slot,
-      oobNotes: input.oobNotes,
-      // No LOCK, so no chain hash to match. Recorded honestly as absent rather
-      // than filled with a plausible-looking value.
-      notesHash: "",
-      amountMsats: input.amountMsats,
-      createdAt: now,
-      attempts: 0,
-      probedAt: now,
-      probeVerdict: "consumed-uncredited",
-      probeReason: input.reason.slice(0, 500),
-      lastError: input.reason.slice(0, 500),
-      poisonedAt: now,
-      unresolvedCredit: true,
-    };
-    touched.push(slot);
-  }
-  saveStash(stash);
-  console.info(`[claim-trace] bearer-probe consumed-uncredited ids=${touched.join(",")}`);
-  return touched;
 }
 
 /** Undo a balance-based archive when the supposed covering value was only an
@@ -566,19 +596,24 @@ export function recordConsumedUncreditedNote(input: {
  * A `probed-dead` archive is likewise out of reach — it rests on the
  * federation's own rejection, which no balance reading can overturn. */
 export function reopenBalanceReconciledCredit(escrowId: string): boolean {
-  const stash = loadStash();
-  const entry = stash[escrowId];
-  if (
-    !entry
-    || entry.resolution !== "balance-reconciled"
-    || (!entry.unresolvedCredit && !isConsumedCreditUnconfirmed(entry))
-  ) return false;
-  delete entry.resolvedAt;
-  delete entry.resolution;
-  entry.unresolvedCredit = true;
-  saveStash(stash);
-  console.info(`[claim-trace] unresolved-credit reopened escrowId=${escrowId} reason=unconfirmed-export`);
-  return true;
+  try {
+    const stash = loadStashStrict();
+    const entry = stash[escrowId];
+    if (
+      !entry
+      || entry.resolution !== "balance-reconciled"
+      || (!entry.unresolvedCredit && !isConsumedCreditUnconfirmed(entry))
+    ) return false;
+    delete entry.resolvedAt;
+    delete entry.resolution;
+    entry.unresolvedCredit = true;
+    saveStash(stash);
+    console.info(`[claim-trace] unresolved-credit reopened escrowId=${escrowId} reason=unconfirmed-export`);
+    return true;
+  } catch (e) {
+    console.error("[chama] pending-redemptions: reopenBalanceReconciledCredit failed (stash kept):", e);
+    return false;
+  }
 }
 
 /** A claim the drain will still try by itself, and that no other Home card
@@ -751,7 +786,13 @@ export async function drainPendingRedemptions(
     // Bump attempts BEFORE the try — we want to count attempts that
     // crash the browser too, not just ones that return cleanly.
     entry.attempts += 1;
-    saveStash({ ...loadStash(), [entry.escrowId]: entry });
+    try {
+      saveStash({ ...loadStashStrict(), [entry.escrowId]: entry });
+    } catch (e) {
+      summary.stillPending++;
+      console.warn(`[chama] pending-redemptions: attempt not recorded for ${entry.escrowId}, skipped:`, e);
+      continue;
+    }
 
     try {
       await fedimint.redeemWithRetry(entry.oobNotes);

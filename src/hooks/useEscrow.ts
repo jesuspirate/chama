@@ -290,6 +290,7 @@ import {
   resetLocalFedimintWallet,
   drainPendingRedemptions,
   stashPendingFunding,
+  markPendingFundingPublishAttempted,
   assertPendingFundingWritable,
   clearPendingFunding,
   drainPendingFundings,
@@ -2679,7 +2680,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
   const lockAndPublishWithEcashAction = useCallback(async (
     escrowId: string,
     oobNotes: string,
-    opts: { savedHandleId?: string; paymentDetailsInChat?: boolean; selectedItems?: SelectedMenuItem[]; buyerPubkey?: string } = {},
+    opts: { savedHandleId?: string; paymentDetailsInChat?: boolean; selectedItems?: SelectedMenuItem[]; buyerPubkey?: string; recoveryLane?: "sdk" | "fedi" } = {},
   ) => {
     const client = requireClient();
     const bridge = requireBridge();
@@ -4886,7 +4887,10 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
       // of Fedi but died before the LOCK published left bearer notes in the
       // funding stash. No-ops outside a Fedi runtime. Fire-and-forget;
       // onBalanceUpdate reflects Fedi balance as notes land.
-      drainPendingFundings().catch((e) =>
+      drainPendingFundings({
+        loadEscrow: (id) => clientRef.current ? clientRef.current.loadEscrow(id) : Promise.resolve(null),
+        hashNotes,
+      }).catch((e) =>
         console.warn("[chama] pending-funding drain error:", e)
       );
 
@@ -5686,6 +5690,8 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
           // would double-attempt an already-consumed note on the boot drain.
           receiveEcash: (notes) => receiveFediEcash(notes),
           stashFunding: stashPendingFunding,
+          markPublishAttempted: markPendingFundingPublishAttempted,
+          loadEscrowState: (id) => requireClient().loadEscrow(id),
           assertStashWritable: assertPendingFundingWritable,
           clearFunding: clearPendingFunding,
           hashNotes,
@@ -5696,6 +5702,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
             const state = await lockAndPublishWithEcashAction(id, notes, {
               ...lockOpts,
               buyerPubkey: fundingBuyerPubkey,
+              recoveryLane: "fedi",
             });
             return { lockedNotesHash: state?.lock?.notesHash ?? null };
           },

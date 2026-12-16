@@ -45,12 +45,15 @@
 // resetLocalFedimintWallet(). Ecash is a bearer token — a wallet reset must
 // never discard notes the federation will still honor.
 
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   getStrictScopedStorageItem,
   readStrictScopedStorageItem,
   removeStrictScopedStorageItem,
   setStrictScopedStorageItem,
 } from "../storage/user-scope.js";
+import { EscrowStatus, type EscrowState } from "../escrow-engine/types.js";
 import { hasFediInternalReceiveEcash, receiveFediEcash } from "./fedi-internal.js";
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -67,6 +70,8 @@ export const MAX_FUNDING_DRAIN_ATTEMPTS = 12;
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
+export type PendingFundingStage = "spent" | "publish-attempted";
+
 export interface PendingFunding {
   /** Escrow ID this funding belongs to (stash key) */
   escrowId: string;
@@ -80,14 +85,34 @@ export interface PendingFunding {
   attempts: number;
   /** Last re-absorb error, if any. Presence = re-absorb has failed at least once. */
   lastError?: string;
+  /** Lifecycle stage: "spent" means notes never entered lockAndPublish;
+   *  "publish-attempted" means a LOCK may have reached relays, so drain MUST
+   *  check relay state before re-absorbing (never hollow out a live escrow). */
+  stage?: PendingFundingStage;
+  /** SHA-256 hex of oobNotes when known. */
+  notesHash?: string;
+}
+
+export interface PendingFundingDrainDeps {
+  /** Fresh relay load + replay for an escrow. Required to safely settle
+   *  `publish-attempted` entries (and legacy entries without a stage). */
+  loadEscrow?: (escrowId: string) => Promise<EscrowState | null>;
+  /** Optional notes hasher override (defaults to SHA-256 hex). */
+  hashNotes?: (oobNotes: string) => Promise<string>;
 }
 
 export interface FundingDrainSummary {
   attempted: number;
   /** Notes confirmed back in Fedi this drain (entry cleared). */
   reabsorbed: number;
+  /** Entries cleared because relay state proved our LOCK committed. */
+  clearedCommitted?: number;
   /** Entries left in the stash for the next drain. */
   stillPending: number;
+}
+
+function sha256Hex(input: string): string {
+  return bytesToHex(sha256(new TextEncoder().encode(input)));
 }
 
 // ── Internal: load/save the whole map ──────────────────────────────────────
@@ -97,7 +122,7 @@ type Stash = Record<string, PendingFunding>;
 /** Parse the stored stash. THROWS when a value exists but is not a stash: it
  *  may hold the only copy of spent bearer notes, so it must never be read as
  *  empty by a writer and then overwritten. */
-function loadStashStrict(read: (key: string) => string | null = getStrictScopedStorageItem): Stash {
+function loadStashStrict(read: (key: string) => string | null = readStrictScopedStorageItem): Stash {
   const raw = read(PENDING_FUNDINGS_KEY);
   if (!raw) return {};
   const parsed: unknown = JSON.parse(raw);
@@ -111,7 +136,7 @@ function loadStashStrict(read: (key: string) => string | null = getStrictScopedS
  *  here and stays untouched on disk. */
 function loadStash(): Stash {
   try {
-    return loadStashStrict();
+    return loadStashStrict(getStrictScopedStorageItem);
   } catch (e) {
     console.warn("[chama] pending-fundings: loadStash failed:", e);
     return {};
@@ -156,6 +181,7 @@ export function stashPendingFunding(input: {
   escrowId: string;
   oobNotes: string;
   amountMsats: number;
+  notesHash?: string;
 }): void {
   const stash = loadStashStrict();
   const existing = stash[input.escrowId];
@@ -166,12 +192,30 @@ export function stashPendingFunding(input: {
     createdAt: existing?.createdAt ?? Date.now(),
     attempts: existing?.attempts ?? 0,
     lastError: existing?.lastError,
+    stage: "spent",
+    notesHash: input.notesHash ?? sha256Hex(input.oobNotes),
   };
   saveStash(stash);
   console.info(
     `[fund-trace] pending-funding-stash escrowId=${input.escrowId} ` +
       `amountMsats=${input.amountMsats}`,
   );
+}
+
+/** Mark an entry as having entered LOCK publishing. From this point forward,
+ *  recovery MUST verify relay state before re-absorbing so a live committed
+ *  escrow is never hollowed out. */
+export function markPendingFundingPublishAttempted(
+  escrowId: string,
+  notesHash?: string,
+): void {
+  const stash = loadStashStrict();
+  const entry = stash[escrowId];
+  if (!entry) return;
+  entry.stage = "publish-attempted";
+  if (notesHash) entry.notesHash = notesHash;
+  else if (!entry.notesHash) entry.notesHash = sha256Hex(entry.oobNotes);
+  saveStash(stash);
 }
 
 /**
@@ -205,33 +249,46 @@ export function listPendingFundingsStrict(): PendingFunding[] {
   return Object.values(loadStashStrict(readStrictScopedStorageItem));
 }
 
+/** True when replayed relay state positively proves our notes did NOT become
+ *  the live LOCK for this trade (a competing LOCK won, our LOCK was refused,
+ *  or the trade was cancelled before locking). */
+export function fediFundingPositivelyUncommitted(
+  state: EscrowState,
+  expectedNotesHash: string,
+): boolean {
+  if (state.lock?.notesHash && state.lock.notesHash !== expectedNotesHash) {
+    return true;
+  }
+  if (state.rejectedLocks?.some((row) => row.event.payload.notesHash === expectedNotesHash)) {
+    return true;
+  }
+  if (state.status === EscrowStatus.CANCELLED && !state.lock?.notesHash) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Re-absorb every stashed funding entry back into the Fedi wallet via
+ * Re-absorb stranded Fedi funding entries back into the Fedi wallet via
  * `receiveFediEcash`. Fire-and-forget from useEscrow.initFedimint, mirroring
  * the claim-side drainPendingRedemptions.
  *
- * Recovers the launch-blocker fund-loss: a fund flow that spent ecash out of
- * Fedi but died before the LOCK published leaves notes here; this puts them
- * back so the user is whole.
- *
- * ── Conservative clearing ─────────────────────────────────────────────────
- * An entry is cleared ONLY on a confirmed `receiveFediEcash` resolve. ANY
- * error — including a Fedi "already spent" on a note that actually landed in
- * an earlier session — leaves the entry in place (bounded by
- * MAX_FUNDING_DRAIN_ATTEMPTS). We would rather keep a benign already-home
- * entry around than risk a single false-clear of live bearer notes. The
- * narrow crash-between-receive-and-clear window therefore leaves a harmless
- * stale entry after the retry budget, never a loss.
- *
- * ── Wrong context is expected, not a crash ────────────────────────────────
- * If Fedi's `receiveEcash` isn't available (not a Fedi Mini-App runtime),
- * this no-ops — funding stashes are only ever created on the Fedi path, so a
- * non-Fedi boot simply leaves them for the next Fedi session.
+ * ── Never hollow out a live escrow ────────────────────────────────────────
+ * - `stage === "spent"` (crashed before LOCK publish began): safe to re-absorb
+ *   immediately.
+ * - `stage === "publish-attempted"` (or legacy entry with no `stage`): a LOCK
+ *   may have landed on relays before the crash. Only clear if relay replay
+ *   proves our LOCK committed (`state.lock.notesHash === expectedHash`), and
+ *   only re-absorb if relay replay positively proves non-commitment. Unknown
+ *   or unavailable relay state keeps the entry untouched.
  */
-export async function drainPendingFundings(): Promise<FundingDrainSummary> {
+export async function drainPendingFundings(
+  deps?: PendingFundingDrainDeps,
+): Promise<FundingDrainSummary> {
   const summary: FundingDrainSummary = {
     attempted: 0,
     reabsorbed: 0,
+    clearedCommitted: 0,
     stillPending: 0,
   };
 
@@ -250,6 +307,48 @@ export async function drainPendingFundings(): Promise<FundingDrainSummary> {
     if (entry.attempts >= MAX_FUNDING_DRAIN_ATTEMPTS) {
       summary.stillPending++;
       continue;
+    }
+
+    const requiresRelayCheck = entry.stage !== "spent";
+    if (requiresRelayCheck) {
+      if (!deps?.loadEscrow) {
+        // Cannot rule out a committed LOCK without relay access — fail closed.
+        summary.stillPending++;
+        continue;
+      }
+      let state: EscrowState | null = null;
+      try {
+        state = await deps.loadEscrow(entry.escrowId);
+      } catch (e) {
+        console.warn(`[chama] pending funding for ${entry.escrowId}: relay check failed, kept:`, e);
+        summary.stillPending++;
+        continue;
+      }
+      if (!state) {
+        summary.stillPending++;
+        continue;
+      }
+      const expectedHash = entry.notesHash ?? (deps.hashNotes
+        ? await deps.hashNotes(entry.oobNotes)
+        : sha256Hex(entry.oobNotes));
+      if (state.lock?.notesHash === expectedHash) {
+        // Our LOCK committed on relays — clear the stash without re-absorbing!
+        clearPendingFunding(entry.escrowId);
+        summary.attempted++;
+        summary.clearedCommitted = (summary.clearedCommitted ?? 0) + 1;
+        console.info(
+          `[chama] pending funding for ${entry.escrowId}: LOCK committed on relays, cleared without re-absorb`,
+        );
+        continue;
+      }
+      if (!fediFundingPositivelyUncommitted(state, expectedHash)) {
+        // Relay absence alone cannot prove our LOCK never landed — keep entry.
+        summary.stillPending++;
+        console.warn(
+          `[chama] pending funding for ${entry.escrowId}: publish-attempted LOCK unconfirmed on relays; kept`,
+        );
+        continue;
+      }
     }
 
     summary.attempted++;
