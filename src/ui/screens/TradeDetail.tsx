@@ -34,6 +34,9 @@ import {
 } from "../../escrow-engine/types.js";
 import { getWinner } from "../../escrow-engine/state-machine.js";
 import type { SettlementCheck } from "../../bond-multisig/onchain-escrow-settle.js";
+import { esploraTransactionUrl } from "../../bond-multisig/esplora-config.js";
+import { MAINNET, SIGNET } from "../../bond-multisig/multisig.js";
+import { openExternalUrl } from "../open-url.js";
 import { isParentStorefront, isChildOrder } from "../../escrow-engine/storefront.js";
 import { OrderMismatchBanner } from "../components/OrderMismatchBanner.js";
 import { payoutRecipientFor } from "../../escrow-engine/recipients.js";
@@ -1245,6 +1248,9 @@ export function TradeDetail({
     if (armTimerRef.current) { clearTimeout(armTimerRef.current); armTimerRef.current = null; }
     setArmedOutcome(null);
   };
+  useEffect(() => () => {
+    if (armTimerRef.current) { clearTimeout(armTimerRef.current); armTimerRef.current = null; }
+  }, []);
   const armOrVote = (outcome: Outcome) => {
     if (voting) return;
     if (armedOutcome === outcome) { disarmVote(); void handleVote(outcome); return; }
@@ -4827,16 +4833,26 @@ function ArbiterCommitmentCard({ bond, tipHeight, cohortPeers, concentration }: 
           })}
         </div>
       )}
-      {bond.fundingTxid && (
-        <a
-          href={`https://mempool.space/tx/${bond.fundingTxid}`}
-          target="_blank"
-          rel="noreferrer noopener"
-          style={{ color: T.muted, fontSize: 9.5, textDecoration: "underline", opacity: 0.8 }}
-        >
-          {t("trade.verifyOnChain")} ↗
-        </a>
-      )}
+      {bond.fundingTxid && (() => {
+        const txUrl = esploraTransactionUrl(
+          bond.address.startsWith("tb1") ? SIGNET : MAINNET,
+          bond.fundingTxid,
+        );
+        return (
+          <a
+            href={txUrl}
+            target="_blank"
+            rel="noreferrer noopener"
+            onClick={(e) => {
+              e.preventDefault();
+              void openExternalUrl(txUrl);
+            }}
+            style={{ color: T.muted, fontSize: 9.5, textDecoration: "underline", opacity: 0.8 }}
+          >
+            {t("trade.verifyOnChain")} ↗
+          </a>
+        );
+      })()}
     </div>
   );
 }

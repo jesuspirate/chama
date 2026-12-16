@@ -249,6 +249,13 @@ export function LiveTradeSurface({
     if (armTimer.current) { clearTimeout(armTimer.current); armTimer.current = null; }
     setArmed(null);
   };
+  useEffect(() => {
+    if (armTimer.current) { clearTimeout(armTimer.current); armTimer.current = null; }
+    setArmed(null);
+  }, [state.votes]);
+  useEffect(() => () => {
+    if (armTimer.current) { clearTimeout(armTimer.current); armTimer.current = null; }
+  }, []);
   // Sending feedback comes from the signed pendingVote preview. It never
   // changes eligibility; ACK/rejection restores the committed engine state.
   const castVote = async (outcome: Outcome) => { await onVote(outcome); };
