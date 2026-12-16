@@ -2083,11 +2083,24 @@ export class EscrowClient {
     if (unacknowledged && !resend) throw new Error("This trade changed after an earlier lock attempt. Reload Chama before locking again.");
     if (resend) wirePayload = JSON.parse(unacknowledged!.content) as LockPayload;
     const signed = resend ? unacknowledged! : await this.signWithSimTag(unsigned);
-    if (state.chamaPolicy) {
+    {
       const parsed = parseEscrowEvent(signed, JSON.stringify(wirePayload), true, { state });
-      if (!parsed.ok) throw new Error(`Invalid share LOCK: ${parsed.error.message}`);
+      if (!parsed.ok) {
+        throw new Error(state.chamaPolicy
+          ? `Invalid share LOCK: ${parsed.error.message}`
+          : `Invalid LOCK: ${parsed.error.message}`);
+      }
       const checked = applyEvent(state, parsed.event);
-      if (!checked.ok) throw new Error(`Invalid share LOCK: ${checked.error.message}`);
+      if (!checked.ok) {
+        throw new Error(state.chamaPolicy
+          ? `Invalid share LOCK: ${checked.error.message}`
+          : `Invalid LOCK (${checked.error.code}): ${checked.error.message}`);
+      }
+      if (checked.state.status !== EscrowStatus.LOCKED) {
+        throw new Error(state.chamaPolicy
+          ? `Invalid share LOCK: trade entered ${checked.state.status} instead of LOCKED`
+          : `This trade is no longer lockable (status: ${checked.state.status}).`);
+      }
     }
 
     let publishOutcome: { custodyDurability: CustodyDurability; error?: string };
@@ -3854,6 +3867,13 @@ export class EscrowClient {
     // EXPIRED while everyone was offline. maybeAutoRefundExpired's own
     // guard now accepts EXPIRED-without-RESOLVE, so this is safe.
     if (result.state.status === EscrowStatus.EXPIRED) {
+      // #43: if this device already durably committed to "release" before
+      // expiry (and lost network before the publish landed), retry the release
+      // on load so healing refund votes have shares to carry. Uncommitted
+      // locks remain untouched here and use withdraw instead.
+      this.maybeAutoRelease(escrowId).catch(e =>
+        console.debug("[escrow] Post-reload expired lock release:", e?.message || e)
+      );
       // Field gap (v2.1.1): an EXPIRED trade whose healing votes already met
       // 2-of-3 but whose RESOLVE never landed was unresolvable by ANY reload —
       // this branch healed missing VOTES but never checked the threshold.
@@ -4791,12 +4811,19 @@ export class EscrowClient {
    *  match the LOCK's own commitment. */
   async maybeAutoRelease(escrowId: string): Promise<void> {
     const state = this.states.get(escrowId);
-    // Past the deadline the trade can only end in a refund, so the funder takes
-    // the sats back (withdraw) instead of exposing the shares.
-    if (!state?.lock.acceptEventId || state.status !== EscrowStatus.LOCKED) return;
+    if (!state?.lock.acceptEventId) return;
     const me = await this.getPubkey();
     const own = this.ownUnreleasedWithheldLock(state, me);
     if (!own) return;
+    if (state.status !== EscrowStatus.LOCKED) {
+      // Past the deadline an uncommitted lock should take sats back (withdraw)
+      // instead of newly exposing shares. If this device ALREADY durably chose
+      // "release" before expiry (and crashed / went offline before publish
+      // succeeded), retry the release in EXPIRED so healing refund votes have
+      // shares to carry (matching state-machine.ts's EXPIRED LOCK_STEP rule).
+      const savedChoice = this.withheldShareStore.load(escrowId, own.notesHash)?.step;
+      if (!(state.status === EscrowStatus.EXPIRED && savedChoice === "release")) return;
+    }
     const key = `${escrowId}:${own.lock.raw.id}`;
     if (this.lockReleasesInFlight.has(key) || this.lockWithdrawsInFlight.has(key)) return;
     this.lockReleasesInFlight.add(key);
