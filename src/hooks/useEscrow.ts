@@ -308,6 +308,7 @@ import {
   deriveCreateFedTags,
   closingFederation,
   closingDateLabel,
+  federationHasClosed,
   effectiveCreateFederationId,
   expectedFederationIdForInvite,
   arbiterFederationStorageScope,
@@ -2528,7 +2529,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
       : closingFederation(cachedFedId);
     if (closing) {
       const lang = getCurrentLang();
-      const err: any = new Error(translate(lang, "app.federationClosingCreate", { date: closingDateLabel(closing.closesOn, lang) }));
+      const err: any = new Error(translate(lang, federationHasClosed(closing.closesOn) ? "app.federationClosedCreate" : "app.federationClosingCreate", { date: closingDateLabel(closing.closesOn, lang) }));
       err.code = "FEDERATION_CLOSING";
       err.closesOn = closing.closesOn;
       throw err;

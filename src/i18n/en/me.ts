@@ -366,4 +366,5 @@ export const me: Record<string, string> = {
   "backup.rowTitle": "Your key",
   "backup.rowHint": "Sign in on another device with it",
   "me.federationClosesOn": "This federation closes on {date}. Send these sats out before then.",
+  "me.federationClosedOn": "This federation closed on {date}. Sending these sats out may no longer work.",
 };

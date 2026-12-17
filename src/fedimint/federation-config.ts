@@ -393,14 +393,14 @@ const CURATED_PRESETS_UNMARKED: FederationPreset[] = [
     name: BP_FEDERATION_NAME,
     federationId: BP_FEDERATION_ID,
     inviteCode: BP_FEDERATION_INVITE,
-    description: "Closes on 15 December 2026.",
+    description: "Closed on 15 December 2026.",
     source: "curated",
   },
   {
     name: BLF_FEDERATION_NAME,
     federationId: BLF_FEDERATION_ID,
     inviteCode: BLF_FEDERATION_INVITE,
-    description: "The first Bitcoin Life Federation. Closes on 15 December 2026.",
+    description: "The first Bitcoin Life Federation. Closed on 15 December 2026.",
     source: "curated",
   },
   {
@@ -446,6 +446,15 @@ export const CURATED_PRESETS: FederationPreset[] = CURATED_PRESETS_UNMARKED.map(
 
 /** The federations a person may pick for NEW use: closing ones are left out. */
 export const PICKABLE_PRESETS: FederationPreset[] = CURATED_PRESETS.filter((preset) => !preset.closesOn);
+
+/** True once a federation's announced last day (YYYY-MM-DD, UTC) is over,
+ *  so copy can say "closed on" instead of "closes on". An unreadable date
+ *  counts as not yet closed (the "closes on" wording stays). */
+export function federationHasClosed(closesOn: string, nowMs: number = Date.now()): boolean {
+  const lastDay = Date.parse(`${closesOn}T00:00:00Z`);
+  if (Number.isNaN(lastDay)) return false;
+  return nowMs >= lastDay + 24 * 60 * 60 * 1000;
+}
 
 /** A closing date (YYYY-MM-DD) as people read it in their language,
  *  e.g. "15 December 2026". The date is the federation's own, so UTC. */

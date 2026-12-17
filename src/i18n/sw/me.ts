@@ -352,4 +352,5 @@ export const me: Record<string, string> = {
   "backup.rowTitle": "Ufunguo wako",
   "backup.rowHint": "Utumie kuingia kwenye kifaa kingine",
   "me.federationClosesOn": "Shirikisho hili linafungwa tarehe {date}. Toa sats hizi kabla ya tarehe hiyo.",
+  "me.federationClosedOn": "Shirikisho hili lilifungwa tarehe {date}. Huenda isiwezekane tena kutoa sats hizi.",
 };
