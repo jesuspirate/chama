@@ -371,4 +371,5 @@ export const me: Record<string, string> = {
   "backup.rowTitle": "Votre clé",
   "backup.rowHint": "Utilisez-la pour vous connecter sur un autre appareil",
   "me.federationClosesOn": "Cette fédération ferme le {date}. Retirez ces sats avant cette date.",
+  "me.federationClosedOn": "Cette fédération a fermé le {date}. Il n'est peut-être plus possible de retirer ces sats.",
 };

@@ -100,7 +100,7 @@ import type { TradeIndexEntry } from "../../escrow-engine/trade-index.js";
 import { readKind0Toggle, writeKind0Toggle, readLocalTradeName, writeLocalTradeName, sanitizeTradeName, generatedNameFor, profileNameFor, type NostrProfileNameMap } from "../nostr-profiles.js";
 import { backgroundPushEnabled, enableBackgroundPush, disableBackgroundPush } from "../../notifications/watch-tags.js";
 import { isWebPushSupported, iosNeedsInstallForPush } from "../../notifications/web-push-client.js";
-import { closingDateLabel, closingFederationForInvite, expectedFederationIdForInvite, federationNameForInvite } from "../../fedimint/federation-config.js";
+import { closingDateLabel, federationHasClosed, closingFederationForInvite, expectedFederationIdForInvite, federationNameForInvite } from "../../fedimint/federation-config.js";
 import { publishedFederationName } from "../../fedimint/federation-inspection.js";
 import { useFederationInfo } from "../components/FederationDisclosure.js";
 import { listArbiterFederationRoutes } from "../../fedimint/arbiter-federation-store.js";
@@ -3057,7 +3057,7 @@ export function FederationClosingNote({ invite }: { invite?: string }) {
   const closing = closingFederationForInvite(invite);
   if (!closing) return null;
   return <div data-federation-closing style={{ marginTop: 6, fontSize: T.fs.secondary, fontWeight: 600, color: T.amber, lineHeight: 1.45 }}>
-    {t("me.federationClosesOn", { date: closingDateLabel(closing.closesOn, lang) })}
+    {t(federationHasClosed(closing.closesOn) ? "me.federationClosedOn" : "me.federationClosesOn", { date: closingDateLabel(closing.closesOn, lang) })}
   </div>;
 }
 

@@ -213,4 +213,24 @@ assert.equal(registry.communityForInvite(OCA_FEDERATION_INVITE)?.slug, "fedi-ora
 assert.equal(registry.communityForInvite(LATNET_FEDERATION_INVITE)?.slug, "fedi-latnet");
 assert.equal(registry.communityForInvite(GBF_FEDERATION_INVITE)?.slug, "us-gbf");
 
+// Dec 2026: once a federation's last day is over, copy says "closed on", not
+// "closes on". Fixed dates, never the wall clock.
+{
+  const at = (iso: string) => Date.parse(iso);
+  assert.equal(config.federationHasClosed("2026-12-15", at("2026-12-14T23:59:59Z")), false);
+  assert.equal(config.federationHasClosed("2026-12-15", at("2026-12-15T23:59:59Z")), false, "the last day itself is still open");
+  assert.equal(config.federationHasClosed("2026-12-15", at("2026-12-16T00:00:00Z")), true);
+  assert.equal(config.federationHasClosed("2026-11-30", at("2026-12-17T00:00:00Z")), true);
+  assert.equal(config.federationHasClosed("not-a-date", at("2030-01-01T00:00:00Z")), false);
+  const { translate } = await import("../i18n/index.js");
+  for (const lang of ["en", "es", "fr", "sw"] as const) {
+    for (const key of ["me.federationClosedOn", "app.federationClosedCreate", "fund.federationClosed"]) {
+      const text = translate(lang, key, { date: "DATE" });
+      assert.ok(text.includes("DATE") && text !== key, `${lang} ${key} names the date`);
+    }
+  }
+  assert.match(translate("en", "fund.federationClosed", { date: "x" }), /closed on x.*No sats were spent/);
+  assert.doesNotMatch(translate("en", "me.federationClosedOn", { date: "x" }), /before then/);
+}
+
 console.log("federation v2 migration: invites, closing set, defaults, wire meaning, shells and funding gate pinned");

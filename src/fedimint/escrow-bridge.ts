@@ -77,7 +77,7 @@ import { signsWithWithheldShareReader } from "../escrow-engine/client-tag.js";
 import { shareCommitment } from "../escrow-engine/holder-shares.js";
 import { buildChamaOperationMeta, recordSatsTrace, type ChamaOperationMeta } from "../payments/sats-trace.js";
 import { receiveFediEcash } from "./fedi-internal.js";
-import { closingDateLabel, closingFederation, effectiveCreateFederationId } from "./federation-config.js";
+import { closingDateLabel, federationHasClosed, closingFederation, effectiveCreateFederationId } from "./federation-config.js";
 import { listPaidLockRecoveries } from "../payments/paid-lock-recovery.js";
 import { getCurrentLang, translate } from "../i18n/index.js";
 
@@ -890,7 +890,7 @@ export class EscrowFedimintBridge {
     // path settles the stash first; nothing new is bought.
     if (getPendingNativeLock(escrowId) || listPaidLockRecoveries().some(row => row.escrowId === escrowId)) return;
     const lang = getCurrentLang();
-    const err: any = new Error(translate(lang, "fund.federationClosing", { date: closingDateLabel(closing.closesOn, lang) }));
+    const err: any = new Error(translate(lang, federationHasClosed(closing.closesOn) ? "fund.federationClosed" : "fund.federationClosing", { date: closingDateLabel(closing.closesOn, lang) }));
     err.code = "FEDERATION_CLOSING";
     err.federationId = closing.federationId;
     err.closesOn = closing.closesOn;
