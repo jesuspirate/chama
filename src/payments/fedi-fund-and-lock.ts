@@ -247,10 +247,25 @@ export async function runFediFundAndLock(
 
   // Mark publish-attempted BEFORE calling lockAndPublish so a crash or
   // ambiguous network error never blindly re-absorbs notes that landed on relays.
-  try {
-    opts.markPublishAttempted?.(escrowId, expectedNotesHash);
-  } catch (e) {
-    console.warn("[chama] fedi-fund: markPublishAttempted failed:", e);
+  // Fail closed: if the mark can't be saved, the stash still says "spent", and
+  // the boot drain would hand these notes back to Fedi without checking relays.
+  // The mark also throws when the saved copy is gone or holds other notes (a
+  // second tab's drain may already have returned them to Fedi).
+  // Publishing then could hollow out a LOCK that did land. Nothing is published
+  // yet, so the notes go back to Fedi now (or stay saved as "spent", which is
+  // true) and no LOCK is attempted.
+  if (stashed) {
+    try {
+      opts.markPublishAttempted?.(escrowId, expectedNotesHash);
+    } catch (e) {
+      console.error("[chama] fedi-fund: markPublishAttempted failed; not publishing:", e);
+      const recovered = await reabsorb();
+      const err = recovered
+        ? "Chama could not confirm this device's safety copy before locking, so it returned your sats to your Fedi wallet. Nothing was locked."
+        : "Chama could not confirm this device's safety copy before locking, so it did not lock. If your sats are not back in your Fedi wallet yet, Chama returns them the next time you open it in Fedi.";
+      emit({ kind: "lock-failed", error: err });
+      return { kind: "lock-failed", error: err };
+    }
   }
 
   // Lock the notes + publish LOCK.

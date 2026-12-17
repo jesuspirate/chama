@@ -204,17 +204,27 @@ export function stashPendingFunding(input: {
 
 /** Mark an entry as having entered LOCK publishing. From this point forward,
  *  recovery MUST verify relay state before re-absorbing so a live committed
- *  escrow is never hollowed out. */
+ *  escrow is never hollowed out.
+ *
+ *  Throws unless the saved entry holds exactly these notes. A missing entry
+ *  (another tab's drain already returned the notes to Fedi, or the account
+ *  scope changed) or one holding different notes means the caller's notes
+ *  have no "publish-attempted" guard, so the caller must not publish. */
 export function markPendingFundingPublishAttempted(
   escrowId: string,
   notesHash?: string,
 ): void {
   const stash = loadStashStrict();
   const entry = stash[escrowId];
-  if (!entry) return;
+  if (!entry) {
+    throw new Error("The saved copy of this funding is gone; refusing to publish its LOCK.");
+  }
+  const savedHash = sha256Hex(entry.oobNotes);
+  if (notesHash && notesHash !== savedHash) {
+    throw new Error("The saved copy of this funding holds different notes; refusing to publish its LOCK.");
+  }
   entry.stage = "publish-attempted";
-  if (notesHash) entry.notesHash = notesHash;
-  else if (!entry.notesHash) entry.notesHash = sha256Hex(entry.oobNotes);
+  entry.notesHash = savedHash;
   saveStash(stash);
 }
 
