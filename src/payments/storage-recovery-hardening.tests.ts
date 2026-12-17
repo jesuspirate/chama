@@ -36,6 +36,7 @@ import {
 import {
   PENDING_FUNDINGS_KEY,
   clearAllPendingFundings,
+  clearPendingFunding,
   drainPendingFundings,
   listPendingFundings,
   markPendingFundingPublishAttempted,
@@ -252,6 +253,60 @@ const sha = (s: string) => bytesToHex(sha256(new TextEncoder().encode(s)));
     assert.equal(received.length, 0, "must not re-absorb inline when relay state is unknown");
     assert.equal(listPendingFundings().length, 1);
     assert.equal(listPendingFundings()[0].stage, "publish-attempted");
+
+    // 5f. The "publish started" mark can't be saved -> NO LOCK is published,
+    // the notes go straight back to Fedi, and nothing is left saved.
+    clearAllPendingFundings();
+    received.length = 0;
+    const notes3 = "fedi-mark-fails";
+    let publishCalls = 0;
+    const t3 = await runFediFundAndLock({
+      escrowId: "fedi_mark_fails",
+      amountMsats: 50_000,
+      description: "test",
+      onPhase: () => {},
+      preflight: async () => {},
+      generateEcash: async () => ({ notes: notes3 }),
+      receiveEcash: async (n) => { received.push(n); },
+      stashFunding: stashPendingFunding,
+      markPublishAttempted: () => { throw new Error("QuotaExceededError"); },
+      clearFunding: (id) => clearPendingFunding(id),
+      hashNotes: async (n) => sha(n),
+      lockAndPublish: async () => { publishCalls++; return { lockedNotesHash: sha(notes3) }; },
+      loadEscrowState: async () => null,
+    });
+    assert.equal(t3.kind, "lock-failed");
+    assert.equal(publishCalls, 0, "no LOCK may be published when the publish-started mark failed");
+    assert.deepEqual(received, [notes3], "the unpublished notes return to Fedi at once");
+    assert.equal(listPendingFundings().length, 0, "returned notes leave no saved copy behind");
+
+    // 5g. Same failure, and Fedi refuses the notes back -> still no LOCK; the
+    // saved copy stays "spent" (true: never published) so the boot drain
+    // returns it without a relay check.
+    received.length = 0;
+    const notes4 = "fedi-mark-fails-fedi-down";
+    let publishCalls2 = 0;
+    const t4 = await runFediFundAndLock({
+      escrowId: "fedi_mark_fails_2",
+      amountMsats: 50_000,
+      description: "test",
+      onPhase: () => {},
+      preflight: async () => {},
+      generateEcash: async () => ({ notes: notes4 }),
+      receiveEcash: async () => { throw new Error("Fedi busy"); },
+      stashFunding: stashPendingFunding,
+      markPublishAttempted: () => { throw new Error("QuotaExceededError"); },
+      clearFunding: () => { throw new Error("must not clear notes Fedi refused"); },
+      hashNotes: async (n) => sha(n),
+      lockAndPublish: async () => { publishCalls2++; return { lockedNotesHash: sha(notes4) }; },
+      loadEscrowState: async () => null,
+    });
+    assert.equal(t4.kind, "lock-failed");
+    assert.equal(publishCalls2, 0, "no LOCK may be published when the publish-started mark failed");
+    const kept = listPendingFundings();
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0].oobNotes, notes4);
+    assert.equal(kept[0].stage, "spent", "never-published notes stay marked spent for the boot drain");
   } finally {
     if (originalWindow === undefined) delete (globalThis as any).window;
     else (globalThis as any).window = originalWindow;
