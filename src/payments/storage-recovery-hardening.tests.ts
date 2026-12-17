@@ -307,6 +307,48 @@ const sha = (s: string) => bytesToHex(sha256(new TextEncoder().encode(s)));
     assert.equal(kept.length, 1);
     assert.equal(kept[0].oobNotes, notes4);
     assert.equal(kept[0].stage, "spent", "never-published notes stay marked spent for the boot drain");
+    // ...and the boot drain does return them, with no relay check needed.
+    received.length = 0;
+    const drained = await drainPendingFundings({ loadEscrow: async () => { throw new Error("relay must not be needed"); } });
+    assert.equal(drained.reabsorbed, 1);
+    assert.deepEqual(received, [notes4]);
+    assert.equal(listPendingFundings().length, 0);
+
+    // 5h. Another tab's drain returns the saved notes to Fedi while this flow
+    // awaits hashNotes. The mark then finds no entry: it must throw, and this
+    // flow must NOT publish a LOCK holding notes that are already back in Fedi.
+    received.length = 0;
+    const notes5 = "fedi-drained-by-other-tab";
+    let publishCalls3 = 0;
+    const t5 = await runFediFundAndLock({
+      escrowId: "fedi_other_tab",
+      amountMsats: 50_000,
+      description: "test",
+      onPhase: () => {},
+      preflight: async () => {},
+      generateEcash: async () => ({ notes: notes5 }),
+      receiveEcash: async (n) => { received.push(n); },
+      stashFunding: stashPendingFunding,
+      markPublishAttempted: markPendingFundingPublishAttempted,
+      clearFunding: (id) => clearPendingFunding(id),
+      hashNotes: async (n) => {
+        // The other tab's drain: stage is "spent", so it returns and clears.
+        await drainPendingFundings({});
+        return sha(n);
+      },
+      lockAndPublish: async () => { publishCalls3++; return { lockedNotesHash: sha(notes5) }; },
+      loadEscrowState: async () => null,
+    });
+    assert.equal(t5.kind, "lock-failed");
+    assert.equal(publishCalls3, 0, "no LOCK may be published for notes another tab already returned");
+    assert.equal(listPendingFundings().length, 0);
+
+    // 5i. The mark refuses an entry that holds different notes.
+    stashPendingFunding({ escrowId: "fedi_mismatch", oobNotes: "saved-notes", amountMsats: 50_000 });
+    assert.throws(() => markPendingFundingPublishAttempted("fedi_mismatch", sha("other-notes")));
+    assert.equal(listPendingFundings()[0].stage, "spent");
+    assert.throws(() => markPendingFundingPublishAttempted("fedi_missing", sha("x")));
+    clearAllPendingFundings();
   } finally {
     if (originalWindow === undefined) delete (globalThis as any).window;
     else (globalThis as any).window = originalWindow;
