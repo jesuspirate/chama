@@ -290,6 +290,7 @@ import {
   resetLocalFedimintWallet,
   drainPendingRedemptions,
   stashPendingFunding,
+  assertNoPendingFunding,
   markPendingFundingPublishAttempted,
   assertPendingFundingWritable,
   clearPendingFunding,
@@ -5723,6 +5724,7 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
           markPublishAttempted: markPendingFundingPublishAttempted,
           loadEscrowState: (id) => requireClient().loadEscrow(id),
           assertStashWritable: assertPendingFundingWritable,
+          assertNoSavedFunding: assertNoPendingFunding,
           clearFunding: clearPendingFunding,
           hashNotes,
           // lockAndPublishWithEcashAction keeps the stale-suppression swallow

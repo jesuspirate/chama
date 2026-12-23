@@ -35,6 +35,7 @@ import {
 } from "../fedimint/pending-redemptions.js";
 import {
   PENDING_FUNDINGS_KEY,
+  assertNoPendingFunding,
   clearAllPendingFundings,
   clearPendingFunding,
   drainPendingFundings,
@@ -348,6 +349,50 @@ const sha = (s: string) => bytesToHex(sha256(new TextEncoder().encode(s)));
     assert.throws(() => markPendingFundingPublishAttempted("fedi_mismatch", sha("other-notes")));
     assert.equal(listPendingFundings()[0].stage, "spent");
     assert.throws(() => markPendingFundingPublishAttempted("fedi_missing", sha("x")));
+    clearAllPendingFundings();
+
+    // 5j. "Try again" after an attempt whose notes stayed saved must refuse
+    // BEFORE Fedi spends again: a second spend would overwrite the only copy
+    // of the first notes. A different trade is unaffected.
+    received.length = 0;
+    let generated = 0;
+    let publishCalls4 = 0;
+    const attempt = (escrowId: string, lockWorks: boolean) => runFediFundAndLock({
+      escrowId,
+      amountMsats: 50_000,
+      description: "test",
+      onPhase: () => {},
+      preflight: async () => {},
+      assertNoSavedFunding: assertNoPendingFunding,
+      generateEcash: async () => ({ notes: `fedi-retry-${++generated}` }),
+      receiveEcash: async (n) => { received.push(n); },
+      stashFunding: stashPendingFunding,
+      markPublishAttempted: markPendingFundingPublishAttempted,
+      clearFunding: (id) => clearPendingFunding(id),
+      hashNotes: async (n) => sha(n),
+      lockAndPublish: async (_id, n) => {
+        publishCalls4++;
+        if (!lockWorks) throw new Error("relay ACK timeout");
+        return { lockedNotesHash: sha(n) };
+      },
+      loadEscrowState: async () => ({ status: EscrowStatus.CREATED, lock: { notesHash: null } } as unknown as EscrowState),
+    });
+    assert.equal((await attempt("fedi_retry", false)).kind, "lock-failed");
+    assert.deepEqual(listPendingFundings().map(e => e.oobNotes), ["fedi-retry-1"]);
+    const retry = await attempt("fedi_retry", true);
+    assert.equal(retry.kind, "lock-failed");
+    assert.match(retry.kind === "lock-failed" ? retry.error : "", /No new sats moved/);
+    assert.equal(generated, 1, "a retry must not spend from Fedi while the first notes are saved");
+    assert.equal(publishCalls4, 1, "a refused retry publishes no second LOCK");
+    assert.deepEqual(listPendingFundings().map(e => [e.oobNotes, e.stage]), [["fedi-retry-1", "publish-attempted"]],
+      "the first attempt's notes survive the retry");
+    assert.equal(received.length, 0);
+    assert.equal((await attempt("fedi_other_trade", true)).kind, "locked");
+    assert.deepEqual(listPendingFundings().map(e => e.oobNotes), ["fedi-retry-1"]);
+
+    // An unreadable stash is not "nothing saved".
+    store.set(scopedStorageKey(PENDING_FUNDINGS_KEY), "{corrupt");
+    assert.throws(() => assertNoPendingFunding("fedi_retry"));
     clearAllPendingFundings();
   } finally {
     if (originalWindow === undefined) delete (globalThis as any).window;
