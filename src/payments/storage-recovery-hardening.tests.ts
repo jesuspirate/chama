@@ -46,6 +46,7 @@ import {
 import { runFediFundAndLock } from "./fedi-fund-and-lock.js";
 import { runRecoveryPayout } from "./balance-recovery.js";
 import { LN_PAY_REFUNDED, LN_PAY_SUBMIT_FAILED } from "./ln-pay-codes.js";
+import { memoryWithheldShareStore, type WithheldShareStore } from "../escrow-engine/withheld-share-store.js";
 
 const store = new Map<string, string>();
 let throwOnGet: ((key: string) => boolean) | null = null;
@@ -444,6 +445,143 @@ const sha = (s: string) => bytesToHex(sha256(new TextEncoder().encode(s)));
     });
     assert.equal(cleared, 1, `${code} clears payout guard`);
     assert.equal(retryable.kind, "payout-failed");
+  }
+}
+
+// 7. #43 held-back pieces rule for Fedi pending fundings.
+{
+  const received: string[] = [];
+  const prevFedi = (globalThis as any).window;
+  (globalThis as any).window = {
+    fediInternal: {
+      async receiveEcash(ecash: string) { received.push(ecash); return { msats: 50_000 }; },
+    },
+  };
+  try {
+    // 7a. Committed unreleased withheld-shares LOCK -> KEPT (not cleared, not re-absorbed).
+    const unreleasedNotes = "fedi-withheld-unreleased";
+    const withheld = memoryWithheldShareStore();
+    stashPendingFunding({ escrowId: "fedi_wh_live", oobNotes: unreleasedNotes, amountMsats: 50_000 });
+    markPendingFundingPublishAttempted("fedi_wh_live", sha(unreleasedNotes));
+    const sLive = await drainPendingFundings({
+      loadEscrow: async () => ({
+        status: EscrowStatus.LOCKED,
+        lock: { notesHash: sha(unreleasedNotes), withheld: { lockerShareIndex: 0 } },
+      } as unknown as EscrowState),
+      withheldShareStore: withheld,
+    });
+    assert.equal(sLive.clearedCommitted, 0, "unreleased withheld LOCK must stay saved");
+    assert.equal(sLive.reabsorbed, 0);
+    assert.equal(sLive.stillPending, 1);
+    assert.equal(listPendingFundings().length, 1);
+    clearAllPendingFundings();
+
+    // 7b. EXPIRED unconfirmed with NO held-back share record -> KEPT (fail closed).
+    const expLegacyNotes = "fedi-expired-no-withheld";
+    stashPendingFunding({ escrowId: "fedi_exp_none", oobNotes: expLegacyNotes, amountMsats: 50_000 });
+    markPendingFundingPublishAttempted("fedi_exp_none", sha(expLegacyNotes));
+    const sNone = await drainPendingFundings({
+      loadEscrow: async () => ({ status: EscrowStatus.EXPIRED, lock: { notesHash: null } } as unknown as EscrowState),
+      withheldShareStore: memoryWithheldShareStore(),
+    });
+    assert.equal(sNone.reabsorbed, 0, "EXPIRED without held-back share record must fail closed");
+    assert.equal(sNone.stillPending, 1);
+    assert.equal(received.length, 0);
+    clearAllPendingFundings();
+
+    // 7c. EXPIRED unconfirmed whose held-back shares were already released -> KEPT.
+    const expRelNotes = "fedi-expired-released";
+    const relStore = memoryWithheldShareStore();
+    assert(relStore.save({
+      escrowId: "fedi_exp_rel",
+      notesHash: sha(expRelNotes),
+      shares: [{ shareIndex: 1, plaintext: "s1" }, { shareIndex: 2, plaintext: "s2" }],
+      savedAt: Date.now(),
+    }));
+    assert(relStore.choose("fedi_exp_rel", sha(expRelNotes), "release"));
+    stashPendingFunding({ escrowId: "fedi_exp_rel", oobNotes: expRelNotes, amountMsats: 50_000 });
+    markPendingFundingPublishAttempted("fedi_exp_rel", sha(expRelNotes));
+    const sRel = await drainPendingFundings({
+      loadEscrow: async () => ({ status: EscrowStatus.EXPIRED, lock: { notesHash: null } } as unknown as EscrowState),
+      withheldShareStore: relStore,
+    });
+    assert.equal(sRel.reabsorbed, 0, "EXPIRED with released held-back shares must NEVER re-absorb");
+    assert.equal(sRel.stillPending, 1);
+    assert.equal(received.length, 0);
+    clearAllPendingFundings();
+
+    // 7d. EXPIRED unconfirmed with unreleased held-back shares, retire fails -> KEPT.
+    const expFailNotes = "fedi-expired-retire-fails";
+    const baseFailStore = memoryWithheldShareStore();
+    assert(baseFailStore.save({
+      escrowId: "fedi_exp_fail",
+      notesHash: sha(expFailNotes),
+      shares: [{ shareIndex: 1, plaintext: "s1" }, { shareIndex: 2, plaintext: "s2" }],
+      savedAt: Date.now(),
+    }));
+    const retireFailsStore: WithheldShareStore = {
+      save: (r) => baseFailStore.save(r),
+      load: (id, h) => baseFailStore.load(id, h),
+      choose: (id, h, s) => baseFailStore.choose(id, h, s),
+      retire: () => false,
+    };
+    stashPendingFunding({ escrowId: "fedi_exp_fail", oobNotes: expFailNotes, amountMsats: 50_000 });
+    markPendingFundingPublishAttempted("fedi_exp_fail", sha(expFailNotes));
+    const sFail = await drainPendingFundings({
+      loadEscrow: async () => ({ status: EscrowStatus.EXPIRED, lock: { notesHash: null } } as unknown as EscrowState),
+      withheldShareStore: retireFailsStore,
+    });
+    assert.equal(sFail.reabsorbed, 0, "failed retire must block re-absorb");
+    assert.equal(sFail.stillPending, 1);
+    assert.equal(received.length, 0);
+
+    // 7e. Same EXPIRED entry once retire succeeds -> tombstoned AND re-absorbed.
+    const sOk = await drainPendingFundings({
+      loadEscrow: async () => ({ status: EscrowStatus.EXPIRED, lock: { notesHash: null } } as unknown as EscrowState),
+      withheldShareStore: baseFailStore,
+    });
+    assert.equal(sOk.reabsorbed, 1, "EXPIRED with durably retired held-back shares re-absorbs");
+    assert.equal(baseFailStore.load("fedi_exp_fail", sha(expFailNotes))?.step, "withdraw");
+    assert.deepEqual(received, [expFailNotes]);
+    assert.equal(listPendingFundings().length, 0);
+
+    // 7f. Rejected withheld-shares LOCK: retire failure blocks re-absorb; success tombstones & re-absorbs.
+    received.length = 0;
+    const rejNotes = "fedi-rejected-withheld";
+    const rejStore = memoryWithheldShareStore();
+    const rejFailStore: WithheldShareStore = {
+      save: (r) => rejStore.save(r),
+      load: (id, h) => rejStore.load(id, h),
+      choose: (id, h, s) => rejStore.choose(id, h, s),
+      retire: () => false,
+    };
+    stashPendingFunding({ escrowId: "fedi_rej_wh", oobNotes: rejNotes, amountMsats: 50_000 });
+    markPendingFundingPublishAttempted("fedi_rej_wh", sha(rejNotes));
+    const rejectedState = {
+      status: EscrowStatus.EXPIRED,
+      lock: { notesHash: null },
+      rejectedLocks: [{
+        code: "EXPIRED_BEFORE_LOCK",
+        event: { payload: { notesHash: sha(rejNotes), withheldShares: true } },
+      }],
+    } as unknown as EscrowState;
+    const sRejFail = await drainPendingFundings({
+      loadEscrow: async () => rejectedState,
+      withheldShareStore: rejFailStore,
+    });
+    assert.equal(sRejFail.reabsorbed, 0, "rejected withheld LOCK must not re-absorb if retire fails");
+    assert.equal(received.length, 0);
+    const sRejOk = await drainPendingFundings({
+      loadEscrow: async () => rejectedState,
+      withheldShareStore: rejStore,
+    });
+    assert.equal(sRejOk.reabsorbed, 1);
+    assert.equal(rejStore.load("fedi_rej_wh", sha(rejNotes))?.step, "withdraw");
+    assert.deepEqual(received, [rejNotes]);
+    assert.equal(listPendingFundings().length, 0);
+  } finally {
+    (globalThis as any).window = prevFedi;
+    clearAllPendingFundings();
   }
 }
 
