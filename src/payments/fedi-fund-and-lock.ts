@@ -51,6 +51,10 @@ export interface RunFediFundAndLockDeps {
    *  can't be read or written, so funding refuses before any ecash leaves
    *  Fedi. Optional so older callers/tests run unchanged. */
   assertStashWritable?: () => void;
+  /** Pre-spend guard — assertNoPendingFunding. Throws when an earlier attempt
+   *  at this trade still has saved notes: the stash holds one entry per trade,
+   *  so spending again would overwrite their only copy. */
+  assertNoSavedFunding?: (escrowId: string) => void;
   /** Remove the stash entry — clearPendingFunding. Called only on a confirmed
    *  outcome (LOCK committed with our notes, or re-absorb confirmed). */
   clearFunding: (escrowId: string) => void;
@@ -178,6 +182,17 @@ export async function runFediFundAndLock(
   } catch {
     const err =
       "Can't fund safely right now — this device can't save a safety copy of the payment. No sats moved.";
+    emit({ kind: "lock-failed", error: err });
+    return { kind: "lock-failed", error: err };
+  }
+
+  // An earlier attempt at this trade may have ended with its notes saved while
+  // its LOCK is unconfirmed. Never spend again over that copy.
+  try {
+    opts.assertNoSavedFunding?.(escrowId);
+  } catch {
+    const err =
+      "An earlier payment for this trade is still saved on this device, so Chama did not take a second one. Reopen Chama in Fedi to check on it. No new sats moved.";
     emit({ kind: "lock-failed", error: err });
     return { kind: "lock-failed", error: err };
   }

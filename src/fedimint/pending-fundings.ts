@@ -170,6 +170,18 @@ export function assertPendingFundingWritable(): void {
 }
 
 /**
+ * Pre-spend guard: throws when this trade already has a saved funding. Entries
+ * are keyed by escrowId alone, so a second spend for the same trade would
+ * overwrite the only copy of the first one's bearer notes. The Fedi flow calls
+ * this BEFORE asking Fedi for ecash, so refusing here moves no sats.
+ */
+export function assertNoPendingFunding(escrowId: string): void {
+  if (loadStashStrict()[escrowId]) {
+    throw new Error("An earlier payment for this trade is still saved on this device.");
+  }
+}
+
+/**
  * Stash spent OOB funding notes to localStorage. Called by the Fedi
  * fund orchestrator AFTER generateFediEcash returns and BEFORE the
  * abort-check + lock.
