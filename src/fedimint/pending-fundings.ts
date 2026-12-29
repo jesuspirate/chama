@@ -54,6 +54,7 @@ import {
   setStrictScopedStorageItem,
 } from "../storage/user-scope.js";
 import { EscrowStatus, type EscrowState } from "../escrow-engine/types.js";
+import { defaultWithheldShareStore, type WithheldShareStore } from "../escrow-engine/withheld-share-store.js";
 import { hasFediInternalReceiveEcash, receiveFediEcash } from "./fedi-internal.js";
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -99,6 +100,8 @@ export interface PendingFundingDrainDeps {
   loadEscrow?: (escrowId: string) => Promise<EscrowState | null>;
   /** Optional notes hasher override (defaults to SHA-256 hex). */
   hashNotes?: (oobNotes: string) => Promise<string>;
+  /** Optional #43 held-back share store override (defaults to device store). */
+  withheldShareStore?: WithheldShareStore;
 }
 
 export interface FundingDrainSummary {
@@ -353,7 +356,17 @@ export async function drainPendingFundings(
       const expectedHash = entry.notesHash ?? (deps.hashNotes
         ? await deps.hashNotes(entry.oobNotes)
         : sha256Hex(entry.oobNotes));
+      const withheldStore = deps.withheldShareStore ?? defaultWithheldShareStore();
       if (state.lock?.notesHash === expectedHash) {
+        // #43: a withheld-shares LOCK is not escrow until its RELEASE. Keep the
+        // saved notes: a later WITHDRAW or refusal still needs them to come back.
+        if (state.lock?.withheld && !state.lock.withheld.releaseEventId) {
+          summary.stillPending++;
+          console.info(
+            `[chama] pending funding for ${entry.escrowId}: withheld-shares LOCK awaiting release; keeping saved notes`,
+          );
+          continue;
+        }
         // Our LOCK committed on relays — clear the stash without re-absorbing!
         clearPendingFunding(entry.escrowId);
         summary.attempted++;
@@ -363,13 +376,62 @@ export async function drainPendingFundings(
         );
         continue;
       }
+      const rejectedWithheld = state.rejectedLocks?.some(
+        (row) => row.event.payload.notesHash === expectedHash && row.event.payload.withheldShares,
+      );
+      if (rejectedWithheld) {
+        // #43: retire before re-absorbing so this device never releases these
+        // held-back shares afterward on a stale read.
+        try {
+          if (!withheldStore.retire(entry.escrowId, expectedHash)) {
+            summary.stillPending++;
+            console.warn(
+              `[chama] pending funding for ${entry.escrowId}: could not retire held-back shares; keeping saved notes`,
+            );
+            continue;
+          }
+        } catch {
+          summary.stillPending++;
+          console.warn(
+            `[chama] pending funding for ${entry.escrowId}: held-back share store unavailable; keeping saved notes`,
+          );
+          continue;
+        }
+      }
       if (!fediFundingPositivelyUncommitted(state, expectedHash)) {
-        // Relay absence alone cannot prove our LOCK never landed — keep entry.
-        summary.stillPending++;
-        console.warn(
-          `[chama] pending funding for ${entry.escrowId}: publish-attempted LOCK unconfirmed on relays; kept`,
-        );
-        continue;
+        // Held-back pieces rule: when an unconfirmed Fedi lock expires with no
+        // LOCK on relays, only re-absorb if THIS device saved the two held-back
+        // shares (#43), never released them, and durably retires them first so
+        // it can never release them afterward. Legacy all-shares locks or
+        // unreadable/missing records fail closed and keep the saved notes.
+        if (state.status === EscrowStatus.EXPIRED && !state.lock?.notesHash) {
+          let allowedToReabsorb = false;
+          try {
+            const held = withheldStore.load(entry.escrowId, expectedHash);
+            if (held && held.step !== "release") {
+              allowedToReabsorb = withheldStore.retire(entry.escrowId, expectedHash);
+            }
+          } catch {
+            allowedToReabsorb = false;
+          }
+          if (!allowedToReabsorb) {
+            summary.stillPending++;
+            console.warn(
+              `[chama] pending funding for ${entry.escrowId}: expired unconfirmed Fedi LOCK without retirable held-back shares; kept`,
+            );
+            continue;
+          }
+          console.info(
+            `[chama] pending funding for ${entry.escrowId}: expired unconfirmed Fedi LOCK; held-back shares retired, re-absorbing`,
+          );
+        } else {
+          // Relay absence alone cannot prove our LOCK never landed — keep entry.
+          summary.stillPending++;
+          console.warn(
+            `[chama] pending funding for ${entry.escrowId}: publish-attempted LOCK unconfirmed on relays; kept`,
+          );
+          continue;
+        }
       }
     }
 
