@@ -64,12 +64,13 @@ export interface RunFediFundAndLockDeps {
   /** Lock OOB notes into 2-of-3 SSS escrow + publish LOCK. Returns the notesHash
    *  the resulting state committed to (null if no LOCK applied — e.g. a stale-
    *  suppression resolve on a terminal trade). Throws on amount mismatch or
-   *  publish failure. */
+   *  publish failure. `withheldUnreleased` is true while that LOCK still holds
+   *  back shares (#43): it is not escrow until its RELEASE. */
   lockAndPublish: (
     escrowId: string,
     notes: string,
     opts: { savedHandleId?: string; paymentDetailsInChat?: boolean; selectedItems?: SelectedMenuItem[] },
-  ) => Promise<{ lockedNotesHash: string | null }>;
+  ) => Promise<{ lockedNotesHash: string | null; withheldUnreleased?: boolean }>;
   /** Mark the stashed funding as having entered LOCK publishing so boot drain
    *  never re-absorbs without checking relay state. */
   markPublishAttempted?: (escrowId: string, notesHash: string) => void;
@@ -139,6 +140,15 @@ async function recoverFailedLock(
       : `${originalError} ${UNSAVED_NOTES_COPY}`;
   emit({ kind: "lock-failed", error: err });
   return { kind: "lock-failed", error: err };
+}
+
+/** Our LOCK landed. Drop the saved notes only once they are really in escrow: a
+ *  withheld-shares LOCK (#43) can still be withdrawn or refused, and the saved
+ *  copy is the only thing that brings those sats back. The boot drain settles a
+ *  kept entry (cleared after RELEASE, returned to Fedi after WITHDRAW). Mirrors
+ *  shouldClearNativeLockAfterPublish. */
+function settleLockedFunding(clear: () => void, withheldUnreleased: boolean | undefined): void {
+  if (!withheldUnreleased) clear();
 }
 
 /** The one state with no durable copy: the stash write failed after the spend,
@@ -285,8 +295,9 @@ export async function runFediFundAndLock(
 
   // Lock the notes + publish LOCK.
   let lockedNotesHash: string | null;
+  let withheldUnreleased: boolean | undefined;
   try {
-    ({ lockedNotesHash } = await opts.lockAndPublish(escrowId, notes, {
+    ({ lockedNotesHash, withheldUnreleased } = await opts.lockAndPublish(escrowId, notes, {
       savedHandleId: opts.savedHandleId, paymentDetailsInChat: opts.paymentDetailsInChat,
       selectedItems: opts.selectedItems,
     }));
@@ -295,7 +306,10 @@ export async function runFediFundAndLock(
     if (opts.loadEscrowState && !isProvenPrePublishRefusal(e)) {
       const replayed = await opts.loadEscrowState(escrowId).catch(() => null);
       if (replayed?.lock?.notesHash === expectedNotesHash) {
-        opts.clearFunding(escrowId);
+        settleLockedFunding(
+          () => opts.clearFunding(escrowId),
+          !!replayed.lock.withheld && !replayed.lock.withheld.releaseEventId,
+        );
         emit({ kind: "locked" });
         return { kind: "locked" };
       }
@@ -322,7 +336,7 @@ export async function runFediFundAndLock(
   // committed. This closes the silent hole where the lock action swallows
   // "Cannot LOCK"/"TERMINAL" and resolves without throwing.
   if (lockedNotesHash !== null && lockedNotesHash === expectedNotesHash) {
-    opts.clearFunding(escrowId);
+    settleLockedFunding(() => opts.clearFunding(escrowId), withheldUnreleased);
     emit({ kind: "locked" });
     return { kind: "locked" };
   }
