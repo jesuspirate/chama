@@ -3622,16 +3622,12 @@ export async function createRealWallet(
               "Preserving it untouched and starting a scoped Fedimint file for this Nostr key."
             );
           } else if (decision.action === "refuse-balance") {
-            const orphanFingerprint = (existing ?? []).slice(0, 4).join(" ");
-            const nostrFingerprint = (opts.mnemonic ?? []).slice(0, 4).join(" ");
             const sats = Math.floor(decision.balanceMsats / 1000);
             const refuseErr = new Error(
               `Refusing to reset local Fedimint wallet: ${sats} sats are ` +
               `held under a seed that differs from your Nostr backup. ` +
               `Resetting destroys them permanently because Fedimint ecash ` +
-              `is bearer cash and is not recoverable from the federation. ` +
-              `Local seed: "${orphanFingerprint}…". ` +
-              `Nostr seed: "${nostrFingerprint}…".`,
+              `is bearer cash and is not recoverable from the federation.`,
             );
             (refuseErr as Error & {
               code?: string;
