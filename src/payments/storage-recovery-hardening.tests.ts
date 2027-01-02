@@ -448,6 +448,84 @@ const sha = (s: string) => bytesToHex(sha256(new TextEncoder().encode(s)));
   }
 }
 
+// 6b. #43: a withheld-shares LOCK from the Fedi flow is not escrow until its
+// RELEASE. The saved notes must outlive the "locked" result, or a WITHDRAW
+// leaves the funder with nothing to bring back.
+{
+  const received: string[] = [];
+  const prevWindow = (globalThis as any).window;
+  (globalThis as any).window = {
+    fediInternal: { async receiveEcash(ecash: string) { received.push(ecash); return { msats: 50_000 }; } },
+  };
+  try {
+    const fund = (escrowId: string, opts: { withheld: boolean; throws?: boolean }) => {
+      const notes = `notes-${escrowId}`;
+      const lock = { notesHash: sha(notes), ...(opts.withheld ? { withheld: { lockerShareIndex: 1 } } : {}) };
+      return runFediFundAndLock({
+        escrowId, amountMsats: 50_000, description: "test", onPhase: () => {},
+        preflight: async () => {},
+        assertNoSavedFunding: assertNoPendingFunding,
+        generateEcash: async () => ({ notes }),
+        receiveEcash: async (n) => { received.push(n); },
+        stashFunding: stashPendingFunding,
+        markPublishAttempted: markPendingFundingPublishAttempted,
+        clearFunding: clearPendingFunding,
+        hashNotes: async (n) => sha(n),
+        lockAndPublish: async () => {
+          if (opts.throws) throw new Error("relay ACK timeout");
+          return { lockedNotesHash: lock.notesHash, withheldUnreleased: opts.withheld };
+        },
+        loadEscrowState: async () => ({ status: EscrowStatus.LOCKED, lock } as unknown as EscrowState),
+      });
+    };
+    for (const throws of [false, true]) {
+      const id = `fedi_withheld_${throws}`;
+      const notes = `notes-${id}`;
+      assert.equal((await fund(id, { withheld: true, throws })).kind, "locked");
+      assert.deepEqual(listPendingFundings().map(e => [e.oobNotes, e.stage]), [[notes, "publish-attempted"]],
+        "an unreleased withheld LOCK keeps the saved notes");
+      assert.equal(received.length, 0, "and never hands them back while the LOCK stands");
+
+      // The funder takes the sats back: the next drain returns them once.
+      const held = memoryWithheldShareStore();
+      const withdrawn = await drainPendingFundings({
+        loadEscrow: async () => ({
+          status: EscrowStatus.CREATED, lock: { notesHash: null },
+          rejectedLocks: [{ code: "WITHDRAWN_BEFORE_ACCEPT", event: { payload: { notesHash: sha(notes), withheldShares: true } } }],
+        } as unknown as EscrowState),
+        withheldShareStore: held,
+      });
+      assert.equal(withdrawn.reabsorbed, 1);
+      assert.deepEqual(received.splice(0), [notes]);
+      assert.equal(held.load(id, sha(notes))?.step, "withdraw");
+      assert.equal(listPendingFundings().length, 0);
+    }
+
+    // Released: the kept entry is cleared, never returned.
+    assert.equal((await fund("fedi_released", { withheld: true })).kind, "locked");
+    const released = await drainPendingFundings({
+      loadEscrow: async () => ({
+        status: EscrowStatus.LOCKED,
+        lock: { notesHash: sha("notes-fedi_released"), withheld: { lockerShareIndex: 1, releaseEventId: "r" } },
+      } as unknown as EscrowState),
+      withheldShareStore: memoryWithheldShareStore(),
+    });
+    assert.equal(released.clearedCommitted, 1);
+    assert.equal(received.length, 0);
+    assert.equal(listPendingFundings().length, 0);
+
+    // An all-shares LOCK is escrow at once, on both paths.
+    for (const throws of [false, true]) {
+      assert.equal((await fund(`fedi_all_shares_${throws}`, { withheld: false, throws })).kind, "locked");
+      assert.equal(listPendingFundings().length, 0);
+    }
+  } finally {
+    clearAllPendingFundings();
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+  }
+}
+
 // 7. #43 held-back pieces rule for Fedi pending fundings.
 {
   const received: string[] = [];

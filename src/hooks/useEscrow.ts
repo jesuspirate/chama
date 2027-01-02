@@ -5736,7 +5736,10 @@ export function useEscrow(config?: UseEscrowConfig): [UseEscrowState, UseEscrowA
               buyerPubkey: fundingBuyerPubkey,
               recoveryLane: "fedi",
             });
-            return { lockedNotesHash: state?.lock?.notesHash ?? null };
+            return {
+              lockedNotesHash: state?.lock?.notesHash ?? null,
+              withheldUnreleased: !!state?.lock?.withheld && !state.lock.withheld.releaseEventId,
+            };
           },
         });
       }
